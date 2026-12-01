@@ -4,6 +4,7 @@ const crypto=require('node:crypto');
 const seed=require('./seed.json');
 const BASE='https://d5d41j9qs7563hjr83ge.wnq2w1o5.apigw.yandexcloud.net';
 const ORIGIN='https://fluffykingrus.github.io';
+const APP='https://fluffykingrus.github.io/3Dim/?live=1';
 const PUBLIC=['services','products','works','header'];
 const STATUS=['Новая','На рассмотрении','Согласовано','Завершено','Отклонено'];
 const ICONS=['figure','gear','model','idea','toy','dish','tree','mechanism'];
@@ -40,6 +41,7 @@ async function database(){
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_state (section Utf8 NOT NULL, revision Utf8, data Utf8, PRIMARY KEY(section))`;
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_orders (id Utf8 NOT NULL, created Utf8, data Utf8, PRIMARY KEY(id))`;
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_reviews (id Utf8 NOT NULL, created Utf8, data Utf8, PRIMARY KEY(id))`;
+  await sql`CREATE TABLE IF NOT EXISTS mid3dim_contacts (id Utf8 NOT NULL, phone Utf8, PRIMARY KEY(id))`;
   return sql;
  })().catch(e=>{dbPromise=null;throw e});
  return dbPromise;
@@ -86,6 +88,8 @@ async function initialize(sql,ctx){
   await sql.begin(async tx=>{if(!await readState(tx,section))await tx`INSERT INTO mid3dim_state (section,revision,data) VALUES (${section},${uuid()},${JSON.stringify(value)})`});
  }
 }
+let initPromise;
+async function ensureInitialized(sql,ctx){if(!initPromise)initPromise=initialize(sql,ctx).catch(e=>{initPromise=null;throw e});return initPromise}
 async function saveState(sql,section,b,ctx){
  const value=await normalize(section,b.value,ctx),rev=uuid();
  return sql.begin(async tx=>{const current=await readState(tx,section);if(!current||current.revision!==b.revision)fail(409,'Данные изменились. Обновите приложение');await tx`UPDATE mid3dim_state SET revision=${rev},data=${JSON.stringify(value)} WHERE section=${section}`;return {revision:rev,value}});
@@ -108,7 +112,7 @@ async function addOrder(sql,b,u){
  return result.order;
 }
 function respond(status,value,headers={}){return {statusCode:status,headers:{'Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'GET,POST,PUT,DELETE,OPTIONS','Access-Control-Allow-Headers':'Content-Type,X-Telegram-Init-Data','Cache-Control':'no-store','Content-Type':'application/json; charset=utf-8',...headers},body:JSON.stringify(value)}}
-async function webhook(event,ctx){const expected=process.env.WEBHOOK_SECRET||crypto.createHmac('sha256',process.env.TG_TOKEN||'').update('mid3dim-webhook').digest('hex');const headers=Object.fromEntries(Object.entries(event.headers||{}).map(([k,v])=>[k.toLowerCase(),v]));if(!process.env.TG_TOKEN||headers['x-telegram-bot-api-secret-token']!==expected)fail(403,'Доступ запрещён');const b=parseBody(event),m=b.message;if(m?.chat?.type==='private'&&/^\/start(?:\s|$)/.test(m.text||''))await telegram('sendMessage',{chat_id:m.chat.id,text:'3Dim — мастерская 3D-печати. Откройте каталог, чтобы оформить заказ.',reply_markup:{inline_keyboard:[[{text:'Открыть 3Dim',web_app:{url:'https://fluffykingrus.github.io/3Dim/'}}]]}});return respond(200,{ok:true})}
+async function webhook(event,ctx){const expected=process.env.WEBHOOK_SECRET||crypto.createHmac('sha256',process.env.TG_TOKEN||'').update('mid3dim-webhook').digest('hex');const headers=Object.fromEntries(Object.entries(event.headers||{}).map(([k,v])=>[k.toLowerCase(),v]));if(!process.env.TG_TOKEN||headers['x-telegram-bot-api-secret-token']!==expected)fail(403,'Доступ запрещён');const b=parseBody(event),m=b.message;if(m?.chat?.type==='private'&&m.contact&&m.from?.id===m.contact.user_id&&typeof m.contact.phone_number==='string'){const sql=await database(),id=String(m.from.id),phone=m.contact.phone_number;await sql`UPSERT INTO mid3dim_contacts (id,phone) VALUES (${id},${phone})`;return respond(200,{ok:true})}if(m?.chat?.type==='private'&&/^\/start(?:\s|$)/.test(m.text||''))await telegram('sendMessage',{chat_id:m.chat.id,text:'3Dim — мастерская 3D-печати. Откройте каталог, чтобы оформить заказ.',reply_markup:{inline_keyboard:[[{text:'Открыть 3Dim',web_app:{url:APP}}]]}});return respond(200,{ok:true})}
 async function handler(event,ctx){
  try{
  const method=event.httpMethod||event.requestContext?.http?.method||'GET',path=(event.path||event.rawPath||'/').split('?')[0];
@@ -120,11 +124,12 @@ async function handler(event,ctx){
  const res=await storage(ctx,'GET','media/'+key);const mime=key.endsWith('.jpg')?'image/jpeg':key.endsWith('.png')?'image/png':'image/webp';
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
- const sql=await database();await initialize(sql,ctx);
+ const sql=await database();await ensureInitialized(sql,ctx);
  if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'0.9.0',ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET')return respond(200,{...await catalog(sql),reviews:await listReviews(sql)});
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET')return respond(200,u);
+ if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
  if(path==='/api/orders'&&method==='POST')return respond(201,{order:await addOrder(sql,parseBody(event),u)});
  if(path==='/api/reviews'&&method==='POST'){
  const b=parseBody(event);if(b.story===true)assertAdmin(u);if(!b.story&&(!Number.isInteger(b.rating)||b.rating<1||b.rating>5))fail(400,'Укажите оценку');
@@ -137,7 +142,7 @@ async function handler(event,ctx){
  if(path.startsWith('/api/admin/orders/')&&method==='PUT'){const id=path.split('/').pop(),b=parseBody(event);if(!STATUS.includes(b.status))fail(400,'Некорректный статус');const order=await sql.begin(async tx=>{const [rows]=await tx`SELECT data FROM mid3dim_orders WHERE id=${id}`;if(!rows.length)fail(404,'Заявка не найдена');const o=JSON.parse(rows[0].data);o.status=b.status;await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(o)} WHERE id=${id}`;return o});return respond(200,{order})}
  if(path.startsWith('/api/admin/reviews/')&&method==='DELETE'){const id=path.split('/').pop();await sql`DELETE FROM mid3dim_reviews WHERE id=${id}`;return respond(200,{ok:true})}
  fail(404,'Метод не найден');
- }catch(e){if(!e.status)console.error('3Dim request failed',e.name);return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен'})}
+ }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен'})}
 }
 module.exports={handler,authenticate,orderData,normalize,assertAdmin};
 })();
