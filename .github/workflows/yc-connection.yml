@@ -44,6 +44,20 @@ jobs:
           echo "Yandex token exchange HTTP: $http"
           if [ "$http" != 200 ]; then
             jq -r 'if (.error|type) == "string" and (.error|test("^[a-zA-Z0-9_-]{1,80}$")) then "OAuth error: "+.error else "OAuth exchange rejected" end' "$tmp/iam.json" || true
+            # Print only the error description, with all token-shaped strings redacted.
+            python3 - "$tmp/iam.json" <<'PY'
+          import json, re, sys, os
+          try:
+              d=json.load(open(sys.argv[1]))
+              msg=str(d.get("error_description") or d.get("message") or "(no description)")
+              for v in (os.environ.get("oidc"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")):
+                  if v: msg=msg.replace(v,"[redacted]")
+              msg=re.sub(r'[A-Za-z0-9_-]{40,}(?:\.[A-Za-z0-9_-]+)*','[redacted]',msg)
+              msg=re.sub(r'[\x00-\x1f\x7f]',' ',msg)[:700]
+              print("Yandex error description: "+msg)
+          except Exception:
+              print("Yandex error description unavailable")
+          PY
             exit 1
           fi
           iam=$(jq -er '.access_token | select(type=="string" and length>0)' "$tmp/iam.json")
