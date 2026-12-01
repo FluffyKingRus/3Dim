@@ -53,9 +53,21 @@ test('failed notification does not invalidate saved order or stop another admini
 
 test('stories validate category, visibility, lengths, and unique identifiers',async()=>{
  const stories=await normalize('stories',seed.stories,{});
- assert.equal(stories.length,6);assert.ok(stories.every(s=>s.visible));
+ assert.equal(stories.length,7);assert.ok(stories.every(s=>s.visible));
  assert.equal((await normalize('stories',[{...stories[0],visible:false}],{}))[0].visible,false);
  await assert.rejects(()=>normalize('stories',[{...stories[0],category:99}],{}),e=>e.status===400);
  await assert.rejects(()=>normalize('stories',[stories[0],stories[0]],{}),e=>e.status===400);
  await assert.rejects(()=>normalize('stories',[{...stories[0],title:'x'.repeat(61)}],{}),e=>e.status===400);
+});
+
+test('information story fields validate without service binding, migration preserves existing edits',async()=>{
+ const {upgradeStories}=require('./index.js');const info=seed.stories[0];
+ const result=await normalize('stories',seed.stories,{});
+ assert.equal(result[0].category,null);assert.deepEqual(result[0].info,info.info);
+ await assert.rejects(()=>normalize('stories',[{...info,category:3}],{}),e=>e.status===400);
+ const old=seed.stories.slice(1).map(s=>s.id==='story-repair'?{...s,title:'Сломалась техника?',desc:'Свой текст',visible:false}:s);
+ const upgraded=upgradeStories([...old,{id:'custom',title:'Custom'}]);
+ assert.deepEqual(upgraded.slice(0,7).map(s=>s.id),seed.stories.map(s=>s.id));
+ assert.equal(upgraded[1].title,'Сломалась деталь?');assert.equal(upgraded[1].desc,'Свой текст');assert.equal(upgraded[1].visible,false);assert.equal(upgraded[7].id,'custom');
+ assert.deepEqual(upgradeStories(upgraded),upgraded);
 });

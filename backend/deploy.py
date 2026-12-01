@@ -94,7 +94,7 @@ def main():
         lock=Path("backend/package-lock.json")
         if lock.exists(): z.write(lock,"package-lock.json")
     body={"functionId":FUNCTION,"runtime":"nodejs22","entrypoint":"index.handler",
-          "description":"3Dim backend 0.9.2 / "+os.environ.get("GITHUB_SHA","")[:12],
+          "description":"3Dim backend 0.9.4 / "+os.environ.get("GITHUB_SHA","")[:12],
           "resources":{"memory":"536870912"},"executionTimeout":"30s","serviceAccountId":RUNTIME_SA,
           "content":base64.b64encode(payload.getvalue()).decode(),"environment":env,"secrets":secrets}
     for k in ("connectivity","namedServiceAccounts","logOptions","metadataOptions","mounts","storageMounts"):
@@ -117,7 +117,7 @@ def main():
                 "responses":{"200":{"description":"Response"}},
                 "x-yc-apigateway-integration":{"type":"cloud_functions","function_id":FUNCTION,
                     "service_account_id":RUNTIME_SA,"payload_format_version":"1.0","tag":"$latest"}}
-    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"0.9.2"},"paths":paths}
+    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"0.9.4"},"paths":paths}
     op=request("Update gateway",GATEWAY_API+"/apigateways/"+GATEWAY,method="PATCH",token=iam,data={"updateMask":"openapiSpec","openapiSpec":json.dumps(spec)})
     wait_operation(op,iam,"Gateway deployment")
     print("5. Smoke tests: database, catalog, storage, anonymous access denied",flush=True)
