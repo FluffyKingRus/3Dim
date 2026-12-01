@@ -1,0 +1,41 @@
+name: Deploy 3Dim backend
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'backend/index.js'
+      - 'backend/package.json'
+      - 'backend/seed.json'
+      - 'backend/deploy.py'
+      - 'backend/index.test.js'
+      - '.github/workflows/deploy-mid3dim.yml'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: mid3dim-deploy
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate code and unit tests
+        run: |
+          node --check backend/index.js
+          node --check backend/client.js
+          node --test backend/index.test.js
+          python3 -m py_compile backend/deploy.py
+      - name: Resolve pinned dependencies
+        working-directory: backend
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - name: Deploy to Yandex Cloud via OIDC and verify
+        run: python3 backend/deploy.py
