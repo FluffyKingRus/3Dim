@@ -10,8 +10,8 @@ FUNCTION_API = "https://serverless-functions.api.cloud.yandex.net/functions/v1"
 GATEWAY_API = "https://serverless-apigateway.api.cloud.yandex.net/apigateways/v1"
 APP = "https://fluffykingrus.github.io/3Dim/?live=1"
 
-def request(label, url, method="GET", token=None, data=None, form=None, expected=(200,), raw=False):
-    headers = {}
+def request(label, url, method="GET", token=None, data=None, form=None, expected=(200,), raw=False, extra_headers=None):
+    headers = dict(extra_headers or {})
     body = None
     if token: headers["Authorization"] = "Bearer " + token
     if data is not None:
@@ -73,7 +73,7 @@ def main():
     admins=env.get("ADMIN_IDS","")
     if "TG_TOKEN" not in secret_names and not re.fullmatch(r"\d+:[A-Za-z0-9_-]{20,}",tg):
         raise RuntimeError("TG_TOKEN absent or masked; refusing deployment")
-    if "ADMIN_IDS" not in secret_names and not re.fullmatch(r"\s*\d+(\s*,\s*\d+)*\s*",admins):
+    if "ADMIN_IDS" not in secret_names and not re.fullmatch(r"\s*\d+(?:[\s,;]+\d+)*\s*",admins):
         raise RuntimeError("ADMIN_IDS absent or masked; refusing deployment")
     for k,v in env.items():
         if v in ("***","*****","<redacted>","[redacted]"): raise RuntimeError("Existing environment has redacted values; refusing deployment")
@@ -94,7 +94,7 @@ def main():
         lock=Path("backend/package-lock.json")
         if lock.exists(): z.write(lock,"package-lock.json")
     body={"functionId":FUNCTION,"runtime":"nodejs22","entrypoint":"index.handler",
-          "description":"3Dim backend 1.0.2 / "+os.environ.get("GITHUB_SHA","")[:12],
+          "description":"3Dim backend 1.0.3 / "+os.environ.get("GITHUB_SHA","")[:12],
           "resources":{"memory":"536870912"},"executionTimeout":"30s","serviceAccountId":RUNTIME_SA,
           "content":base64.b64encode(payload.getvalue()).decode(),"environment":env,"secrets":secrets}
     for k in ("connectivity","namedServiceAccounts","logOptions","metadataOptions","mounts","storageMounts"):
@@ -117,7 +117,7 @@ def main():
                 "responses":{"200":{"description":"Response"}},
                 "x-yc-apigateway-integration":{"type":"cloud_functions","function_id":FUNCTION,
                     "service_account_id":RUNTIME_SA,"payload_format_version":"1.0","tag":"$latest"}}
-    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.2"},"paths":paths}
+    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.3"},"paths":paths}
     op=request("Update gateway",GATEWAY_API+"/apigateways/"+GATEWAY,method="PATCH",token=iam,data={"updateMask":"openapiSpec","openapiSpec":json.dumps(spec)})
     wait_operation(op,iam,"Gateway deployment")
     print("5. Smoke tests: database, catalog, storage, anonymous access denied",flush=True)
@@ -125,7 +125,7 @@ def main():
     for i in range(8):
         try:
             health=request("Health",BASE+"/api/health")
-            if health.get("version")=="1.0.2" and health.get("statsSchema")==1 and health.get("build")==17 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
+            if health.get("version")=="1.0.3" and health.get("statsSchema")==1 and health.get("build")==18 and health.get("notificationSchema")==2 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
         except RuntimeError:
             pass
         time.sleep(5)
@@ -159,6 +159,28 @@ def main():
             response=request("Telegram "+method,root+method,method="POST",data=data)
             if not response.get("ok"): raise RuntimeError("Telegram "+method+" failed")
         print("Telegram webhook and menu configured",flush=True)
+    # Test the actual Yandex runtime's outbound Telegram connection, not only the CI runner.
+    if tg and admins and "TG_TOKEN" not in secret_names and "ADMIN_IDS" not in secret_names:
+        print("7. Test notification delivery through deployed function",flush=True)
+        for n, admin_id in enumerate(dict.fromkeys(re.split(r"[\s,;]+", admins.strip())), 1):
+            fields={"auth_date":str(int(time.time())),"user":json.dumps({"id":int(admin_id),"first_name":"3Dim deployment check"},separators=(",",":"))}
+            check="\n".join(k+"="+v for k,v in sorted(fields.items()))
+            key=hmac.new(b"WebAppData",tg.encode(),hashlib.sha256).digest()
+            fields["hash"]=hmac.new(key,check.encode(),hashlib.sha256).hexdigest()
+            init=urllib.parse.urlencode(fields)
+            mask(init)
+            try:
+                test=request("Runtime notification test",BASE+"/api/admin/notifications",method="POST",data={"test":True},extra_headers={"X-Telegram-Init-Data":init})
+                stage=test.get("stage","unknown")
+                code=test.get("code","OK" if test.get("ok") else "UNKNOWN")
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}",str(stage)): stage="unknown"
+                if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}",str(code)): code="UNKNOWN"
+                print("Administrator #"+str(n)+": "+str(stage)+" / "+str(code),flush=True)
+                if not test.get("ok"): print("::warning::Telegram runtime notification check failed: "+str(stage)+" / "+str(code),flush=True)
+            except RuntimeError as exc:
+                print("::warning::Runtime notification endpoint: "+str(exc),flush=True)
+    else:
+        print("Runtime notification check skipped: configuration managed by Lockbox",flush=True)
     print("DEPLOYMENT CHECKS PASSED",flush=True)
 
 if __name__=="__main__":

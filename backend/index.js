@@ -197,7 +197,16 @@ async function adminStats(sql,u){
 }
 
 async function listOrders(sql){const [rows]=await sql`SELECT data FROM mid3dim_orders ORDER BY created DESC LIMIT 500`;return rows.map(r=>normalizeOrder(JSON.parse(r.data)))}
-async function telegram(method,body){if(!process.env.TG_TOKEN)throw Error('Telegram not configured');const res=await fetch('https://api.telegram.org/bot'+process.env.TG_TOKEN+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(6000)});if(!res.ok)throw Error('Telegram HTTP '+res.status);const data=await res.json();if(!data.ok)throw Error('Telegram rejected request');return data.result}
+function telegramFailure(code,message){const err=new Error(message);err.telegramCode=String(code);return err}
+async function telegram(method,body){
+ if(!process.env.TG_TOKEN)throw telegramFailure('TOKEN_MISSING','Telegram not configured');
+ let res;
+ try{res=await fetch('https://api.telegram.org/bot'+process.env.TG_TOKEN+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(8000)})}
+ catch(e){const code=e?.name==='TimeoutError'||e?.cause?.code==='ETIMEDOUT'||e?.cause?.code==='UND_ERR_CONNECT_TIMEOUT'?'TIMEOUT':['ENOTFOUND','EAI_AGAIN','ECONNREFUSED','ECONNRESET','ENETUNREACH','EHOSTUNREACH'].includes(e?.cause?.code)?e.cause.code:'NETWORK';throw telegramFailure(code,'Telegram network '+code)}
+ const data=await res.json().catch(()=>null);
+ if(!res.ok||!data?.ok)throw telegramFailure(data?.error_code||res.status,'Telegram HTTP '+(data?.error_code||res.status));
+ return data.result;
+}
 
 const CLOSED=new Set(['Заказ выдан','Заказ отменён']);
 const ACTION_STATUS=new Set(['Изменилась цена','Уточняем детали']);
@@ -428,14 +437,25 @@ async function retryNewNotices(sql,u){
  const results=await Promise.allSettled(rows.map(r=>deliverNewNotice(sql,r)));
  return {attempted:rows.length,delivered:results.filter(r=>r.status==='fulfilled'&&r.value).length};
 }
-async function testAdminNotification(u){
+function notificationError(e){
+ const code=e?.telegramCode||'UNKNOWN';
+ const errors={TOKEN_MISSING:'Токен бота не настроен',401:'Токен отклонён Telegram',403:'Бот не может писать в ваш чат. Откройте @mid3dim_bot, снимите блокировку и нажмите /start.',400:'Telegram отклонил запрос. Возможно, личный чат с ботом ещё не начат.',429:'Telegram ограничил частоту сообщений',TIMEOUT:'Сервер Yandex Cloud не получил ответ от Telegram вовремя',ENOTFOUND:'Сервер не смог разрешить адрес api.telegram.org',EAI_AGAIN:'Ошибка DNS при соединении с Telegram',ECONNREFUSED:'Telegram-соединение отклонено',ECONNRESET:'Соединение с Telegram прервано',ENETUNREACH:'Нет маршрута до Telegram',EHOSTUNREACH:'Telegram недоступен из сети сервера',NETWORK:'Ошибка сети между Yandex Cloud и Telegram'};
+ return {code,error:errors[code]||'Telegram не подтвердил запрос'};
+}
+async function testAdminNotification(u,send=telegram){
  assertAdmin(u);
- try{await telegram('sendMessage',{chat_id:u.id,text:'3Dim · Проверка уведомлений. Если вы получили это сообщение, бот может отправлять вам уведомления.'});return {ok:true}}
- catch(e){return {ok:false,error:/403/.test(String(e?.message))?'Бот не может писать в ваш чат. Откройте @mid3dim_bot, снимите блокировку и нажмите /start.':'Telegram отклонил запрос или недоступен. Проверьте чат бота и журналы функции.'}}
+ let bot,stage='getMe';
+ try{
+  const identity=await send('getMe',{});bot=identity?.username||'';
+  if(bot.toLowerCase()!=='mid3dim_bot')return {ok:false,stage,code:'WRONG_BOT',error:'Токен принадлежит другому боту'};
+  stage='sendMessage';
+  await send('sendMessage',{chat_id:u.id,text:'3Dim · Проверка уведомлений. Если вы получили это сообщение, бот может отправлять вам уведомления.'});
+  return {ok:true,stage,bot};
+ }catch(e){return {ok:false,stage,bot,...notificationError(e)}}
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
- const ids=adminIds();return {pending:rows.filter(r=>ids.has(r.recipient)).length,configured:ids.size};
+ const ids=adminIds();return {pending:rows.filter(r=>ids.has(r.recipient)).length,configured:ids.size,version:'1.0.3'};
 }
 
 async function addOrder(sql,b,u,ctx){
@@ -460,7 +480,7 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.2',build:17,fixSchema:1,statsSchema:1,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.3',build:18,notificationSchema:2,fixSchema:1,statsSchema:1,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
@@ -488,5 +508,5 @@ async function handler(event,ctx){
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен'})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError};
 })();

@@ -152,3 +152,14 @@ test('fallback notification strips web app button on explicit rejection',async()
  await sendOrderNotice(async(method,body)=>{attempts.push(body);if(body.reply_markup)throw Error('Telegram HTTP 400');return true},{chat_id:'42',text:'test',reply_markup:{}});
  assert.equal(attempts.length,2);assert.equal(attempts[1].reply_markup,undefined);
 });
+
+test('notification diagnostics distinguish runtime network from rejected recipient',async()=>{
+ const {testAdminNotification}=require('./index.js');const admin={id:'42',is_admin:true};const calls=[];
+ const ok=await testAdminNotification(admin,async(method,body)=>{calls.push(method);return method==='getMe'?{username:'mid3dim_bot'}:{message_id:1}});
+ assert.equal(ok.ok,true);assert.deepEqual(calls,['getMe','sendMessage']);
+ const network=await testAdminNotification(admin,async()=>{throw Object.assign(Error('network'),{telegramCode:'TIMEOUT'})});
+ assert.equal(network.stage,'getMe');assert.equal(network.code,'TIMEOUT');
+ const blocked=await testAdminNotification(admin,async(method)=>{if(method==='getMe')return {username:'mid3dim_bot'};throw Object.assign(Error('blocked'),{telegramCode:'403'})});
+ assert.equal(blocked.stage,'sendMessage');assert.equal(blocked.code,'403');assert.equal(blocked.ok,false);
+ await assert.rejects(()=>testAdminNotification({id:'43',is_admin:false},async()=>{throw Error('must not be called')}),e=>e.status===403);
+});
