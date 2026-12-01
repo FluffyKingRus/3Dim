@@ -429,7 +429,7 @@ async function deliverNewNotice(sql,row,send=telegram){
  const claim=await sql.begin(async tx=>{
   const [rows]=await tx`SELECT id,orderId,recipient,state,lease,attempts FROM mid3dim_order_notifications WHERE id=${row.id}`;
   const r=rows[0];if(!r||r.state==='sent'||r.state==='sending'&&r.lease>now)return null;
-  if(!adminIds().has(r.recipient))return null;
+  if(!/^\d+$/.test(r.recipient))return null;
   await tx`UPDATE mid3dim_order_notifications SET state=${'sending'},lease=${lease},attempts=${String(Number(r.attempts||0)+1)} WHERE id=${r.id}`;
   return r;
  });
@@ -439,7 +439,10 @@ async function deliverNewNotice(sql,row,send=telegram){
   const [rows]=await sql`SELECT data FROM mid3dim_orders WHERE id=${claim.orderId}`;
   if(!rows.length)throw Error('Order not found');
   const o=normalizeOrder(JSON.parse(rows[0].data));
-  await sendOrderNotice(send,{chat_id:claim.recipient,text:orderMessage(o),reply_markup:{inline_keyboard:[[{text:'Открыть заказ',web_app:{url:APP+'&section=admin&order='+encodeURIComponent(o.id)}}]]}});
+  const isAdmin=adminIds().has(claim.recipient);
+  if(!isAdmin&&String(o.userId)!==claim.recipient)throw Error('Recipient not authorized');
+  const text=isAdmin?orderMessage(o):['3Dim · Заказ принят','№ '+o.id.slice(0,8).toUpperCase(),o.productName,'Статус: '+o.status].join('\n');
+  await sendOrderNotice(send,{chat_id:claim.recipient,text,reply_markup:{inline_keyboard:[[{text:'Открыть заказ',web_app:{url:APP+(isAdmin?'&section=admin':'')+'&order='+encodeURIComponent(o.id)}}]]}});
   delivered=true;
  }catch(e){console.warn('3Dim new order notification failed',String(e?.message||'').replace(/[^a-zA-Z0-9 .-]/g,'').slice(0,80))}
  await sql`UPDATE mid3dim_order_notifications SET state=${delivered?'sent':'pending'},lease=${''} WHERE id=${claim.id} AND lease=${lease}`;
@@ -450,7 +453,7 @@ async function flushNewOrder(sql,orderId){
  await Promise.allSettled(rows.map(row=>deliverNewNotice(sql,row)));
 }
 async function retryNewNotices(sql,u){
- assertAdmin(u);const [rows]=await sql`SELECT id,orderId,recipient,state,lease,attempts FROM mid3dim_order_notifications WHERE state != ${'sent'} LIMIT 6`;
+ assertAdmin(u);await reconcileOrderNotices(sql);const [rows]=await sql`SELECT id,orderId,recipient,state,lease,attempts FROM mid3dim_order_notifications WHERE state != ${'sent'} LIMIT 6`;
  const results=await Promise.allSettled(rows.map(r=>deliverNewNotice(sql,r)));
  return {attempted:rows.length,delivered:results.filter(r=>r.status==='fulfilled'&&r.value).length};
 }
@@ -472,16 +475,73 @@ async function testAdminNotification(u,send=telegram){
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
- const ids=adminIds();return {pending:rows.filter(r=>ids.has(r.recipient)).length,configured:ids.size,version:'1.0.4'};
+ const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.5'};
 }
 
-async function addOrder(sql,b,u,ctx){
+
+function orderStageError(stage,e){
+ if(e?.status)return e;
+ console.error('3Dim checkout stage',stage,e?.name||'Error',typeof e?.code==='number'?e.code:'');
+ const messages={read:'Не удалось проверить заявку в базе данных',catalog:'Не удалось получить актуальную стоимость',photos:'Не удалось загрузить фотографии в хранилище',save:'Не удалось сохранить заявку в базе данных'};
+ const err=new Error(messages[stage]||'Не удалось оформить заявку');err.status=503;err.stage=stage;return err;
+}
+async function addOrder(sql,b,u,ctx,upload=orderPhotos){
  if(!/^[a-zA-Z0-9-]{16,80}$/.test(b.requestId||''))fail(400,'Некорректный номер заявки');
- const [existing]=await sql`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(existing.length){const old=normalizeOrder(JSON.parse(existing[0].data));if(old.userId!==u.id)fail(409,'Повторный номер заявки');await flushNewOrder(sql,old.id).catch(()=>{});return old}orderData(b,await catalog(sql),u);const photos=await orderPhotos(b.photos,ctx,b.requestId,u);
- const result=await sql.begin(async tx=>{const [rows]=await tx`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(rows.length){const old=JSON.parse(rows[0].data);if(old.userId!==u.id)fail(409,'Повторный номер заявки');return {order:old,created:false}}
- const c=await catalog(tx);const order=orderData(b,c,u);order.photos=photos;await tx`INSERT INTO mid3dim_orders (id,created,data) VALUES (${order.id},${order.date},${JSON.stringify(order)})`;await enqueueNewOrder(tx,order);return {order,created:true}});
- if(result.created){await Promise.allSettled([flushNewOrder(sql,result.order.id),notifyOrderEvent(result.order,u,'created',result.order.status,telegram,new Set())]);}
- return result.order;
+ const readExisting=async()=>{const [rows]=await sql`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(!rows.length)return null;const o=normalizeOrder(JSON.parse(rows[0].data));if(String(o.userId)!==String(u.id))fail(409,'Повторный номер заявки');return o};
+ let existing;try{existing=await readExisting()}catch(e){throw orderStageError('read',e)}if(existing)return existing;
+ let order;
+ try{const section=await readState(sql,b.fixed===true?'products':'services');if(!section)throw Error('Catalog unavailable');order=orderData(b,b.fixed===true?{products:section.value}:{services:section.value},u)}
+ catch(e){throw orderStageError('catalog',e)}
+ try{order.photos=await upload(b.photos,ctx,b.requestId,u)}catch(e){throw orderStageError('photos',e)}
+ // The durable order itself carries the intent to enqueue notifications.
+ // No Telegram or notification-table operation is part of the order write.
+ order.noticeQueueReady=false;
+ try{
+  await sql`INSERT INTO mid3dim_orders (id,created,data) VALUES (${order.id},${order.date},${JSON.stringify(order)})`;
+ }catch(e){
+  // Idempotent retry after a competing insert or an ambiguous commit response.
+  let saved;try{saved=await readExisting()}catch(readError){if(readError?.status===409)throw readError}
+  if(saved)return saved;
+  throw orderStageError('save',e);
+ }
+ return order;
+}
+async function ensureOrderNotices(sql,o){
+ if(o.noticeQueueReady!==false)return;
+ const recipients=new Set([...adminIds(),String(o.userId)]);
+ for(const recipient of recipients){
+  if(!/^\d+$/.test(recipient))continue;
+  const id=o.id+':'+recipient;
+  const [rows]=await sql`SELECT id FROM mid3dim_order_notifications WHERE id=${id}`;
+  if(rows.length)continue;
+  try{await sql`INSERT INTO mid3dim_order_notifications (id,orderId,recipient,state,lease,attempts) VALUES (${id},${o.id},${recipient},${'pending'},${''},${'0'})`}
+  catch(e){const [existing]=await sql`SELECT id FROM mid3dim_order_notifications WHERE id=${id}`;if(!existing.length)throw e}
+ }
+ // Re-read in transaction to avoid overwriting any concurrent edits.
+ await sql.begin(async tx=>{
+  const current=await readOrder(tx,o.id,{is_admin:true});
+  if(current.noticeQueueReady!==false)return;
+  current.noticeQueueReady=true;
+  await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(current)} WHERE id=${o.id}`;
+ });
+}
+async function processOrderNotices(sql,id,u){
+ const o=await readOrder(sql,id,u);
+ await ensureOrderNotices(sql,o);
+ await flushNewOrder(sql,id);
+ return {ok:true};
+}
+async function reconcileOrderNotices(sql){
+ let cursor='',repaired=0;
+ for(;;){
+  const [rows]=await sql`SELECT id,data FROM mid3dim_orders WHERE id > ${cursor} ORDER BY id LIMIT 200`;
+  for(const row of rows){
+   const o=normalizeOrder(JSON.parse(row.data));
+   if(o.noticeQueueReady===false){try{await ensureOrderNotices(sql,o);repaired++}catch(e){console.warn('3Dim notice queue reconciliation failed',e?.name||'Error')}if(repaired>=6)return}
+  }
+  if(rows.length<200)return;
+  cursor=rows[rows.length-1].id;
+ }
 }
 function respond(status,value,headers={}){return {statusCode:status,headers:{'Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'GET,POST,PUT,DELETE,OPTIONS','Access-Control-Allow-Headers':'Content-Type,X-Telegram-Init-Data','Cache-Control':'no-store','Content-Type':'application/json; charset=utf-8',...headers},body:JSON.stringify(value)}}
 async function webhook(event,ctx){const expected=process.env.WEBHOOK_SECRET||crypto.createHmac('sha256',process.env.TG_TOKEN||'').update('mid3dim-webhook').digest('hex');const headers=Object.fromEntries(Object.entries(event.headers||{}).map(([k,v])=>[k.toLowerCase(),v]));if(!process.env.TG_TOKEN||headers['x-telegram-bot-api-secret-token']!==expected)fail(403,'Доступ запрещён');const b=parseBody(event),m=b.message;if(m?.chat?.type==='private'&&m.contact&&m.from?.id===m.contact.user_id&&typeof m.contact.phone_number==='string'){const sql=await database(),id=String(m.from.id),phone=m.contact.phone_number;await sql`UPSERT INTO mid3dim_contacts (id,phone) VALUES (${id},${phone})`;return respond(200,{ok:true})}if(m?.chat?.type==='private'&&/^\/start(?:\s|$)/.test(m.text||''))await telegram('sendMessage',{chat_id:m.chat.id,text:'3Dim — мастерская 3D-печати. Откройте каталог, чтобы оформить заказ.',reply_markup:{inline_keyboard:[[{text:'Открыть 3Dim',web_app:{url:APP}}]]}});return respond(200,{ok:true})}
@@ -497,8 +557,8 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.4',build:19,notificationSchema:3,fixSchema:1,statsSchema:1,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
- if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,reviews:await listReviews(sql)})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.5',build:20,checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:1,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,checkoutSchema:1,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
  if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
@@ -506,6 +566,8 @@ async function handler(event,ctx){
  if(path==='/api/orders'&&method==='GET')return respond(200,{orders:await listMyOrders(sql,u)});
  const privateMatch=/^\/api\/orders\/([A-Za-z0-9-]+)\/photos\/([a-f0-9]+\.jpg)$/.exec(path);
  if(privateMatch&&method==='GET')return await getPrivatePhoto(sql,privateMatch[1],privateMatch[2],u,ctx);
+ const notifyMatch=/^\/api\/orders\/([A-Za-z0-9-]+)\/notify$/.exec(path);
+ if(notifyMatch&&method==='POST')return respond(200,await processOrderNotices(sql,notifyMatch[1],u));
  const orderMatch=/^\/api\/orders\/([A-Za-z0-9-]+)$/.exec(path);
  if(orderMatch&&method==='GET')return respond(200,{order:await readOrder(sql,orderMatch[1],u)});
  if(orderMatch&&method==='PUT')return respond(200,{order:await changeOrder(sql,orderMatch[1],parseBody(event),u,ctx)});
@@ -523,7 +585,7 @@ async function handler(event,ctx){
  if(path.startsWith('/api/admin/orders/')&&method==='PUT'){const id=path.split('/').pop(),input=parseBody(event);return respond(200,{order:await changeOrder(sql,id,input,u,ctx)})}
  if(path.startsWith('/api/admin/reviews/')&&method==='DELETE'){const id=path.split('/').pop();await sql`DELETE FROM mid3dim_reviews WHERE id=${id}`;return respond(200,{ok:true})}
  fail(404,'Метод не найден');
- }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен'})}
+ }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен',...(e.stage?{stage:e.stage}:{})})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError};
 })();

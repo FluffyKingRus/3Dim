@@ -175,3 +175,26 @@ test('Telegram transport reports TCP connection timeout without exposing token',
  const request=()=>{const req=new EventEmitter();req.end=()=>{const socket=new EventEmitter();req.emit('socket',socket);socket.emit('lookup',null);req.emit('error',Object.assign(Error('private URL'),{code:'ETIMEDOUT'}))};return req};
  await assert.rejects(()=>telegramRequest('getMe',{},fakeToken,request),e=>e.telegramCode==='TIMEOUT'&&e.networkPhase==='TCP'&&!e.message.includes(fakeToken));
 });
+
+test('checkout commits independently of Telegram and notification table, retries use same id',async()=>{
+ const {addOrder}=require('./index.js');const orders=new Map();let writes=0,uploads=0;
+ const sql=async(parts,...args)=>{const q=parts.join('?');
+  if(q.includes('mid3dim_order_notifications'))throw Error('queue unavailable');
+  if(q.startsWith('SELECT data FROM mid3dim_orders'))return [[...(orders.has(args[0])?[{data:orders.get(args[0])}]:[])]];
+  if(q.includes('FROM mid3dim_state'))return [[{revision:'r',data:JSON.stringify(cat.services)}]];
+  if(q.startsWith('INSERT INTO mid3dim_orders')){writes++;orders.set(args[0],args[2]);return [[]]}
+  throw Error('unexpected query');
+ };
+ const u={id:'43'};const upload=async()=>{uploads++;return [{key:'photo.jpg',owner:'43'}]};
+ const first=await addOrder(sql,req,u,{},upload);
+ assert.equal(first.status,'Заказ в обработке');assert.equal(first.noticeQueueReady,false);assert.equal(first.photos.length,1);
+ const repeat=await addOrder(sql,req,u,{},upload);assert.equal(repeat.id,first.id);assert.equal(writes,1);assert.equal(uploads,1);
+ await assert.rejects(()=>addOrder(sql,req,{id:'44'},{},upload),e=>e.status===409);
+});
+test('photo and database errors identify stage; no order is saved when photos fail',async()=>{
+ const {addOrder}=require('./index.js');let inserted=false;
+ const sql=async(parts,...args)=>{const q=parts.join('?');if(q.includes('FROM mid3dim_orders'))return [[]];if(q.includes('FROM mid3dim_state'))return [[{revision:'r',data:JSON.stringify(cat.services)}]];if(q.includes('INSERT INTO mid3dim_orders')){inserted=true;throw Error('DB failure')}throw Error('unexpected query')};
+ await assert.rejects(()=>addOrder(sql,req,{id:'43'},{},async()=>{throw Error('storage failure')}),e=>e.status===503&&e.stage==='photos');
+ assert.equal(inserted,false);
+ await assert.rejects(()=>addOrder(sql,req,{id:'43'},{},async()=>[]),e=>e.status===503&&e.stage==='save');
+});
