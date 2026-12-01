@@ -213,7 +213,7 @@ function transitionOrder(input,b,u,now=new Date().toISOString()){
  if(action==='status'){
   if(!STATUS.includes(b.status))fail(400,'Некорректный статус');
   if(b.status==='Изменилась цена'||b.status==='Уточняем детали')fail(400,'Используйте изменение цены или вопрос');
-  if(b.status==='Заказ в работе'){const start=o.productionStart&&o.status==='Заказ в работе'?o.productionStart:now;o.plannedEnd=deadline(b.plannedEnd,start);o.productionStart=start}
+  if(b.status==='Заказ в работе'){const start=o.productionStart&&o.status==='Заказ в работе'?o.productionStart:now;const prev=o.plannedEnd;o.plannedEnd=deadline(b.plannedEnd,start);o.productionStart=start;if(prev!==o.plannedEnd)history(o,u,'Плановый срок',o.plannedEnd,now)}
   if(b.status==='Заказ отправлен'){o.shipping={service:str(b.service,100),track:str(b.track,160),url:trackingUrl(b.url)}}
   if(b.status==='Заказ отменён')o.cancelReason=str(b.reason,1000);
   o.pendingPrice=null;o.question=null;o.resumeStatus=null;setStatus(o,b.status,u,now);
@@ -259,9 +259,9 @@ function transitionOrder(input,b,u,now=new Date().toISOString()){
 function trackingUrl(v){if(!v)return '';const s=str(v,500);if(!/^https:\/\/[^\s]+$/i.test(s))fail(400,'Ссылка должна начинаться с https://');return s}
 async function notifyOrderEvent(o,u,event,oldStatus,send=telegram,ids=adminIds()){
  const changed=oldStatus!==o.status;
- const labels={status:'Статус заказа изменён',price:'Изменилась цена',acceptPrice:'Цена согласована',rejectPrice:'Заказ отменён',discount:'Предоставлена скидка',deadline:'Изменился срок',question:'Уточняем детали',message:'Новое сообщение',delivery:'Данные получения подтверждены или изменены',shipping:'Данные отправления обновлены'};
+ const labels={created:'Заказ принят',status:'Статус заказа изменён',price:'Изменилась цена',acceptPrice:'Цена согласована',rejectPrice:'Заказ отменён',discount:'Предоставлена скидка',deadline:'Изменился срок',question:'Уточняем детали',message:'Новое сообщение',delivery:'Данные получения подтверждены или изменены',shipping:'Данные отправления обновлены'};
  const text=[labels[event]||'Заказ обновлён','№ '+o.id.slice(0,8).toUpperCase(),o.productName,'Статус: '+o.status,'Стоимость: '+(o.pendingPrice?o.pendingPrice.old+' → '+o.pendingPrice.new:o.price)+' ₽',o.plannedEnd?'Плановая готовность: '+o.plannedEnd:'',o.shipping&&o.status==='Заказ отправлен'?'Доставка: '+o.shipping.service+' · '+o.shipping.track:'',o.cancelReason&&o.status==='Заказ отменён'?'Причина: '+o.cancelReason:''].filter(Boolean).join('\n').slice(0,3900);
- const recipients=new Set(changed?[o.userId,...ids]:u.is_admin?[o.userId]:[...ids]);
+ const recipients=new Set(event==='created'?[o.userId]:changed?[o.userId,...ids]:u.is_admin?[o.userId]:[...ids]);
  // Client-originated changes are also sent to all administrators.
  const results=await Promise.allSettled([...recipients].map(chat_id=>Promise.resolve().then(()=>send('sendMessage',{chat_id,text,reply_markup:{inline_keyboard:[[{text:'Открыть заказ',web_app:{url:APP+'&order='+encodeURIComponent(o.id)+(ids.has(chat_id)&&chat_id!==o.userId?'&section=admin':'')}}]]}}))));
  const failed=results.filter(r=>r.status==='rejected').length;if(failed)console.warn('3Dim order event notifications failed: '+failed);return {failed,delivered:results.length-failed};
@@ -270,11 +270,12 @@ async function changeOrder(sql,id,b,u,ctx){
  // Ownership checked before upload and again in the transaction.
  const current=await readOrder(sql,id,u);
  if(b.revision!==current.revision)fail(409,'Заказ изменился. Обновите карточку');
- if(b.action==='question')assertAdmin(u);
+ if(b.action==='question'){assertAdmin(u);if(b.asCustomer===true)fail(403,'Доступ запрещён')}if(['question','message'].includes(b.action)&&CLOSED.has(current.status)&&b.action==='message')fail(409,'Заказ закрыт');
  const input={...b,savedPhotos:[]};
  if(['question','message'].includes(b.action))input.savedPhotos=await orderPhotos(b.photos,ctx,id,u);
- const result=await sql.begin(async tx=>{const o=await readOrder(tx,id,u);const result=transitionOrder(o,input,u);await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(result.order)} WHERE id=${id}`;return result});
- await notifyOrderEvent(result.order,u,result.event,result.oldStatus);return result.order;
+ const actor=input.asCustomer===true&&String(current.userId)===u.id?{...u,is_admin:false}:u;
+ const result=await sql.begin(async tx=>{const o=await readOrder(tx,id,actor);const result=transitionOrder(o,input,actor);await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(result.order)} WHERE id=${id}`;return result});
+ await notifyOrderEvent(result.order,actor,result.event,result.oldStatus);return result.order;
 }
 async function getPrivatePhoto(sql,id,key,u,ctx){
  if(!privateKeyOk(key))fail(404,'Фото не найдено');const o=await readOrder(sql,id,u);
@@ -308,10 +309,10 @@ async function notifyNewOrder(o,send=telegram,ids=adminIds()){
 }
 async function addOrder(sql,b,u,ctx){
  if(!/^[a-zA-Z0-9-]{16,80}$/.test(b.requestId||''))fail(400,'Некорректный номер заявки');
- const [existing]=await sql`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(existing.length){const old=normalizeOrder(JSON.parse(existing[0].data));if(old.userId!==u.id)fail(409,'Повторный номер заявки');return old}const photos=await orderPhotos(b.photos,ctx,b.requestId,u);
+ const [existing]=await sql`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(existing.length){const old=normalizeOrder(JSON.parse(existing[0].data));if(old.userId!==u.id)fail(409,'Повторный номер заявки');return old}orderData(b,await catalog(sql),u);const photos=await orderPhotos(b.photos,ctx,b.requestId,u);
  const result=await sql.begin(async tx=>{const [rows]=await tx`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(rows.length){const old=JSON.parse(rows[0].data);if(old.userId!==u.id)fail(409,'Повторный номер заявки');return {order:old,created:false}}
  const c=await catalog(tx);const order=orderData(b,c,u);order.photos=photos;await tx`INSERT INTO mid3dim_orders (id,created,data) VALUES (${order.id},${order.date},${JSON.stringify(order)})`;return {order,created:true}});
- if(result.created)await notifyNewOrder(result.order);
+ if(result.created){await Promise.allSettled([notifyNewOrder(result.order),notifyOrderEvent(result.order,u,'created',result.order.status,telegram,new Set())]);}
  return result.order;
 }
 function respond(status,value,headers={}){return {statusCode:status,headers:{'Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'GET,POST,PUT,DELETE,OPTIONS','Access-Control-Allow-Headers':'Content-Type,X-Telegram-Init-Data','Cache-Control':'no-store','Content-Type':'application/json; charset=utf-8',...headers},body:JSON.stringify(value)}}
@@ -329,7 +330,7 @@ async function handler(event,ctx){
  }
  const sql=await database();await ensureInitialized(sql,ctx);
  if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.0',orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
- if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,reviews:await listReviews(sql)})}
+ if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET')return respond(200,u);
  if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
