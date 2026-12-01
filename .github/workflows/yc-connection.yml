@@ -1,0 +1,38 @@
+name: Verify Yandex Cloud connection
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/yc-connection.yml'
+permissions:
+  id-token: write
+  contents: read
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Exchange GitHub OIDC and verify function access
+        env:
+          YC_SA_ID: ajebac1pvbl4r10dtb72
+          YC_FUNCTION_ID: d4ehuusjttpkdjdnch09
+          OIDC_AUDIENCE: https://github.com/FluffyKingRus
+        shell: bash
+        run: |
+          set -euo pipefail
+          aud=$(jq -nr --arg v "$OIDC_AUDIENCE" '$v|@uri')
+          oidc=$(curl --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$aud" | jq -er '.value')
+          echo "::add-mask::$oidc"
+          iam=$(curl --fail --silent --show-error -X POST 'https://auth.yandex.cloud/oauth/token' \
+            --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+            --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
+            --data-urlencode "audience=$YC_SA_ID" \
+            --data-urlencode "subject_token=$oidc" \
+            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token' | jq -er '.access_token')
+          echo "::add-mask::$iam"
+          curl --fail --silent --show-error -o /dev/null \
+            -H "Authorization: Bearer $iam" \
+            "https://serverless-functions.api.cloud.yandex.net/functions/v1/functions/$YC_FUNCTION_ID"
+          echo "OIDC exchange and function metadata access verified. No cloud resources changed."
