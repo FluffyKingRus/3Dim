@@ -6,7 +6,7 @@ const BASE='https://d5d41j9qs7563hjr83ge.wnq2w1o5.apigw.yandexcloud.net';
 const ORIGIN='https://fluffykingrus.github.io';
 const APP='https://fluffykingrus.github.io/3Dim/?live=1';
 const PUBLIC=['services','products','works','header','stories'];
-const STATUS=['Новая','На рассмотрении','Согласовано','Завершено','Отклонено'];
+const STATUS=['Заказ в обработке','Изменилась цена','Уточняем детали','Заказ в работе','Заказ готов','Заказ отправлен','Заказ выдан','Заказ отменён'];
 const ICONS=['figure','gear','model','idea','toy','dish','tree','mechanism'];
 const fail=(status,message)=>{const e=new Error(message);e.status=status;throw e};
 const str=(v,max,required=true)=>{if(typeof v!=='string'||v.length>max||required&&!v.trim())fail(400,'Проверьте текстовые поля');return v.trim()};
@@ -157,18 +157,143 @@ async function saveState(sql,section,b,ctx){
 }
 async function catalog(sql){const result={},revisions={};for(const section of PUBLIC){const r=await readState(sql,section);if(!r)throw Error('Uninitialized');result[section]=r.value;revisions[section]=r.revision}return {...result,revisions}}
 async function listReviews(sql){const [rows]=await sql`SELECT data FROM mid3dim_reviews ORDER BY created DESC LIMIT 200`;return rows.map(r=>JSON.parse(r.data))}
-async function listOrders(sql){const [rows]=await sql`SELECT data FROM mid3dim_orders ORDER BY created DESC LIMIT 500`;return rows.map(r=>JSON.parse(r.data))}
+async function listOrders(sql){const [rows]=await sql`SELECT data FROM mid3dim_orders ORDER BY created DESC LIMIT 500`;return rows.map(r=>normalizeOrder(JSON.parse(r.data)))}
 async function telegram(method,body){if(!process.env.TG_TOKEN)throw Error('Telegram not configured');const res=await fetch('https://api.telegram.org/bot'+process.env.TG_TOKEN+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(6000)});if(!res.ok)throw Error('Telegram HTTP '+res.status);const data=await res.json();if(!data.ok)throw Error('Telegram rejected request');return data.result}
+
+const CLOSED=new Set(['Заказ выдан','Заказ отменён']);
+const ACTION_STATUS=new Set(['Изменилась цена','Уточняем детали']);
+const OLD_STATUS={'Новая':'Заказ в обработке','На рассмотрении':'Заказ в обработке','Согласовано':'Заказ в обработке','Завершено':'Заказ выдан','Отклонено':'Заказ отменён'};
+const orderIdOk=id=>typeof id==='string'&&/^[a-zA-Z0-9-]{1,80}$/.test(id);
+const privateKeyOk=k=>typeof k==='string'&&/^[a-f0-9]{64}\.jpg$/.test(k);
+function deliveryData(v){
+ if(!v||!['pickup','delivery'].includes(v.method))fail(400,'Укажите способ получения');
+ if(v.method==='pickup')return {method:'pickup'};
+ return {method:'delivery',service:str(v.service,100),recipient:str(v.recipient,200),address:str(v.address,500),postcode:str(v.postcode,30)};
+}
+function normalizeOrder(o){
+ return {...o,status:OLD_STATUS[o.status]||o.status,category:o.category||o.title,productName:o.productName||o.title,basePrice:o.basePrice??o.price,discount:o.discount??null,photos:o.photos||[],delivery:o.delivery||{method:'pickup'},messages:o.messages||[],history:o.history||[],revision:o.revision||'legacy',statusAt:o.statusAt||o.date,productionStart:o.productionStart||null,plannedEnd:o.plannedEnd||null};
+}
+function assertOwner(o,u){if(!u.is_admin&&String(o.userId)!==String(u.id))fail(404,'Заказ не найден')}
+async function readOrder(sql,id,u){if(!orderIdOk(id))fail(404,'Заказ не найден');const [rows]=await sql`SELECT data FROM mid3dim_orders WHERE id=${id}`;if(!rows.length)fail(404,'Заказ не найден');const o=normalizeOrder(JSON.parse(rows[0].data));assertOwner(o,u);return o}
+async function listMyOrders(sql,u){const [rows]=await sql`SELECT data FROM mid3dim_orders ORDER BY created DESC`;return rows.map(r=>normalizeOrder(JSON.parse(r.data))).filter(o=>String(o.userId)===u.id)}
+async function orderPhotos(values,ctx,id,u){
+ if(values==null)return [];
+ if(!Array.isArray(values)||values.length>5)fail(400,'До пяти фотографий');
+ const keys=[];
+ for(const v of values){
+  const m=typeof v==='string'&&/^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(v);
+  if(!m||m[1].length>320000)fail(400,'Фото должно быть JPEG до 240 КБ');
+  const buf=Buffer.from(m[1],'base64');if(buf.length<4||buf.length>240000||buf[0]!==255||buf[1]!==216||buf[buf.length-2]!==255||buf[buf.length-1]!==217)fail(400,'Некорректное фото');
+  const key=crypto.createHash('sha256').update(buf).digest('hex')+'.jpg';
+  await storage(ctx,'PUT','orders/'+id+'/'+u.id+'/'+key,buf,'image/jpeg');
+  if(!keys.includes(key))keys.push(key);
+ }
+ return keys.map(key=>({key,owner:u.id}));
+}
+function deadline(v,start){
+ if(typeof v!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(v))fail(400,'Укажите плановую дату');
+ const end=Date.parse(v+'T23:59:59+07:00');
+ if(!Number.isFinite(end)||new Date(end+7*3600000).toISOString().slice(0,10)!==v||end<=Date.parse(start))fail(400,'Плановая дата должна быть позже начала работы');
+ return v;
+}
+function history(o,u,event,detail,now){o.history.push({at:now,actor:u.is_admin?'admin':'client',actorId:u.id,actorName:u.name||'',event,detail});}
+function setStatus(o,status,u,now){
+ if(o.status===status)return;
+ const old=o.status;o.status=status;o.statusAt=now;history(o,u,'Статус',old+' → '+status,now);
+}
+function resumeStatus(o,u,now){const target=o.resumeStatus&&!ACTION_STATUS.has(o.resumeStatus)?o.resumeStatus:'Заказ в обработке';o.resumeStatus=null;o.pendingPrice=null;o.question=null;setStatus(o,target,u,now)}
+function transitionOrder(input,b,u,now=new Date().toISOString()){
+ const o=normalizeOrder(input);o.history=[...o.history];o.messages=[...o.messages];
+ if(b.revision!==o.revision)fail(409,'Заказ изменился. Обновите карточку');
+ const action=b.action;
+ if(['status','price','discount','deadline','question','shipping'].includes(action))assertAdmin(u);
+ if(!u.is_admin&&String(o.userId)!==u.id)fail(404,'Заказ не найден');
+ const oldStatus=o.status;
+ const adminChange=()=>{if(!ACTION_STATUS.has(o.status))o.resumeStatus=o.status;};
+ if(action==='status'){
+  if(!STATUS.includes(b.status))fail(400,'Некорректный статус');
+  if(b.status==='Изменилась цена'||b.status==='Уточняем детали')fail(400,'Используйте изменение цены или вопрос');
+  if(b.status==='Заказ в работе'){const start=o.productionStart&&o.status==='Заказ в работе'?o.productionStart:now;o.plannedEnd=deadline(b.plannedEnd,start);o.productionStart=start}
+  if(b.status==='Заказ отправлен'){o.shipping={service:str(b.service,100),track:str(b.track,160),url:trackingUrl(b.url)}}
+  if(b.status==='Заказ отменён')o.cancelReason=str(b.reason,1000);
+  o.pendingPrice=null;o.question=null;o.resumeStatus=null;setStatus(o,b.status,u,now);
+ }else if(action==='price'){
+  const amount=price(b.price);if(amount===o.price)fail(400,'Цена не изменилась');
+  const reason=str(b.reason??'',1000,false);adminChange();
+  o.pendingPrice={old:o.price,new:amount,reason};o.question=null;setStatus(o,'Изменилась цена',u,now);history(o,u,'Предложена цена',o.price+' → '+amount+' ₽ '+reason,now);
+ }else if(action==='acceptPrice'||action==='rejectPrice'){
+  if(String(o.userId)!==u.id||o.status!=='Изменилась цена'||!o.pendingPrice)fail(409,'Нет ожидающей согласования цены');
+  if(action==='acceptPrice'){o.price=o.pendingPrice.new;o.basePrice=o.price;o.discount=null;history(o,u,'Цена согласована',o.price+' ₽',now);resumeStatus(o,u,now)}
+  else{o.cancelReason='Клиент не согласовал новую цену';o.pendingPrice=null;o.question=null;o.resumeStatus=null;setStatus(o,'Заказ отменён',u,now)}
+ }else if(action==='discount'){
+  if(!['amount','percent'].includes(b.kind))fail(400,'Некорректный вид скидки');
+  const value=price(b.value),base=price(o.basePrice);
+  if((b.kind==='percent'&&value>100)||(b.kind==='amount'&&value>base))fail(400,'Скидка превышает стоимость');
+  const amount=b.kind==='percent'?Math.round(base*value)/100:value;
+  const previous=o.price;o.discount={kind:b.kind,value,amount};o.price=Math.round((base-amount)*100)/100;
+  if(o.pendingPrice){o.pendingPrice=null;resumeStatus(o,u,now)}
+  history(o,u,'Скидка',previous+' → '+o.price+' ₽ (−'+amount+' ₽)',now);
+ }else if(action==='deadline'){
+  if(!o.productionStart)fail(400,'Сначала переведите заказ в работу');
+  const previous=o.plannedEnd;o.plannedEnd=deadline(b.plannedEnd,o.productionStart);history(o,u,'Срок изменён',(previous||'не указан')+' → '+o.plannedEnd+' '+str(b.reason??'',1000,false),now);
+ }else if(action==='question'||action==='message'){
+  if(CLOSED.has(o.status)&&action==='message')fail(409,'Заказ закрыт');
+  const text=str(b.text??'',2000,false),photos=b.savedPhotos||[];
+  if(!text&&!photos.length)fail(400,'Введите сообщение или добавьте фото');
+  if(o.messages.length>=200)fail(409,'Лимит сообщений достигнут');
+  o.messages.push({id:uuid(),at:now,actor:u.is_admin?'admin':'client',name:u.name||'',text,photos});
+  if(action==='question'){adminChange();o.pendingPrice=null;o.question=text;setStatus(o,'Уточняем детали',u,now)}
+  if(action==='message'&&String(o.userId)===u.id&&o.status==='Уточняем детали'){resumeStatus(o,u,now)}
+  history(o,u,action==='question'?'Запрошены детали':'Сообщение',text.slice(0,300),now);
+ }else if(action==='delivery'){
+  if(!u.is_admin&&(String(o.userId)!==u.id||o.status!=='Заказ готов'))fail(409,'Данные получения доступны после готовности');
+  const next=deliveryData(b.delivery),changed=JSON.stringify(next)!==JSON.stringify(o.delivery);o.delivery=next;o.deliveryConfirmedAt=now;
+  history(o,u,changed?'Данные получения изменены':'Данные получения подтверждены',next.method==='delivery'?next.service:'Самовывоз',now);
+ }else if(action==='shipping'){
+  o.shipping={service:str(b.service,100),track:str(b.track,160),url:trackingUrl(b.url)};
+  history(o,u,'Данные отправления',o.shipping.service+' · '+o.shipping.track,now);
+ }else fail(400,'Неизвестное действие');
+ o.revision=uuid();o.updatedAt=now;
+ return {order:o,oldStatus,event:action};
+}
+function trackingUrl(v){if(!v)return '';const s=str(v,500);if(!/^https:\/\/[^\s]+$/i.test(s))fail(400,'Ссылка должна начинаться с https://');return s}
+async function notifyOrderEvent(o,u,event,oldStatus,send=telegram,ids=adminIds()){
+ const changed=oldStatus!==o.status;
+ const labels={status:'Статус заказа изменён',price:'Изменилась цена',acceptPrice:'Цена согласована',rejectPrice:'Заказ отменён',discount:'Предоставлена скидка',deadline:'Изменился срок',question:'Уточняем детали',message:'Новое сообщение',delivery:'Данные получения подтверждены или изменены',shipping:'Данные отправления обновлены'};
+ const text=[labels[event]||'Заказ обновлён','№ '+o.id.slice(0,8).toUpperCase(),o.productName,'Статус: '+o.status,'Стоимость: '+(o.pendingPrice?o.pendingPrice.old+' → '+o.pendingPrice.new:o.price)+' ₽',o.plannedEnd?'Плановая готовность: '+o.plannedEnd:'',o.shipping&&o.status==='Заказ отправлен'?'Доставка: '+o.shipping.service+' · '+o.shipping.track:'',o.cancelReason&&o.status==='Заказ отменён'?'Причина: '+o.cancelReason:''].filter(Boolean).join('\n').slice(0,3900);
+ const recipients=new Set(changed?[o.userId,...ids]:u.is_admin?[o.userId]:[...ids]);
+ // Client-originated changes are also sent to all administrators.
+ const results=await Promise.allSettled([...recipients].map(chat_id=>Promise.resolve().then(()=>send('sendMessage',{chat_id,text,reply_markup:{inline_keyboard:[[{text:'Открыть заказ',web_app:{url:APP+'&order='+encodeURIComponent(o.id)+(ids.has(chat_id)&&chat_id!==o.userId?'&section=admin':'')}}]]}}))));
+ const failed=results.filter(r=>r.status==='rejected').length;if(failed)console.warn('3Dim order event notifications failed: '+failed);return {failed,delivered:results.length-failed};
+}
+async function changeOrder(sql,id,b,u,ctx){
+ // Ownership checked before upload and again in the transaction.
+ const current=await readOrder(sql,id,u);
+ if(b.revision!==current.revision)fail(409,'Заказ изменился. Обновите карточку');
+ if(b.action==='question')assertAdmin(u);
+ const input={...b,savedPhotos:[]};
+ if(['question','message'].includes(b.action))input.savedPhotos=await orderPhotos(b.photos,ctx,id,u);
+ const result=await sql.begin(async tx=>{const o=await readOrder(tx,id,u);const result=transitionOrder(o,input,u);await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(result.order)} WHERE id=${id}`;return result});
+ await notifyOrderEvent(result.order,u,result.event,result.oldStatus);return result.order;
+}
+async function getPrivatePhoto(sql,id,key,u,ctx){
+ if(!privateKeyOk(key))fail(404,'Фото не найдено');const o=await readOrder(sql,id,u);
+ const photo=[...o.photos,...o.messages.flatMap(m=>m.photos||[])].find(p=>p.key===key);
+ if(!photo||!/^\d+$/.test(photo.owner))fail(404,'Фото не найдено');
+ const res=await storage(ctx,'GET','orders/'+id+'/'+photo.owner+'/'+key);
+ const bytes=Buffer.from(await res.arrayBuffer());return respond(200,{data:'data:image/jpeg;base64,'+bytes.toString('base64')});
+}
+
 function orderData(b,c,u){const fixed=b.fixed===true;const list=fixed?c.products:c.services;const item=list.find(x=>x.id===b.itemId);if(!item||fixed&&!item.available)fail(409,'Изделие недоступно. Обновите каталог');
  const phone=str(b.phone,40);if(!/^\+?[\d\s()-]+$/.test(phone)||phone.replace(/\D/g,'').length<10||phone.replace(/\D/g,'').length>15)fail(400,'Укажите корректный телефон');
  const comment=str(b.comment??'',2000,!fixed),opts=b.options??[];if(!Array.isArray(opts)||opts.length>40||new Set(opts).size!==opts.length||opts.some(i=>!Number.isInteger(i)||i<0||!item.opts?.[i])||fixed&&opts.length)fail(400,'Некорректные опции');
  const total=(Math.round(item.price*100)+(fixed?0:opts.reduce((s,i)=>s+Math.round(item.opts[i][1]*100),0)))/100;
- return {id:str(b.requestId,80),title:item.title,options:fixed?[]:opts.map(i=>item.opts[i][0]),price:total,fixed,phone,comment,status:'Новая',date:new Date().toISOString(),userId:u.id};
+ const now=new Date().toISOString();return {id:str(b.requestId,80),title:item.title,category:item.title,productName:str(b.productName??item.title,150),options:fixed?[]:opts.map(i=>item.opts[i][0]),price:total,basePrice:total,fixed,phone,comment,status:'Заказ в обработке',date:now,statusAt:now,userId:u.id,customerName:u.name||'',delivery:b.delivery?deliveryData(b.delivery):{method:'pickup'},photos:[],messages:[],history:[{at:now,actor:'client',actorId:u.id,actorName:u.name||'',event:'Заказ создан',detail:'Заказ в обработке'}],revision:uuid(),productionStart:null,plannedEnd:null};
 }
 function orderMessage(o){
  const amount=new Intl.NumberFormat('ru-RU',{maximumFractionDigits:2}).format(o.price)+' ₽';
- return ['🟠 Новая заявка 3Dim','№ '+o.id.slice(0,8).toUpperCase(),'','Изделие: '+o.title,
- 'Стоимость: '+(o.fixed?'':'от ')+amount,'Телефон: '+o.phone,'Статус: Новая','',
+ return ['🟠 Новая заявка 3Dim','№ '+o.id.slice(0,8).toUpperCase(),'','Изделие: '+(o.productName||o.title),
+ 'Стоимость: '+(o.fixed?'':'от ')+amount,'Телефон: '+o.phone,'Статус: '+o.status,'',
  'Доп. услуги: '+(o.options.join(', ')||'Нет').slice(0,1000),
  'Комментарий: '+(o.comment||'Не указан')].join('\n').slice(0,4000);
 }
@@ -181,10 +306,11 @@ async function notifyNewOrder(o,send=telegram,ids=adminIds()){
  else console.info('3Dim order notifications: '+deliveries.length+' delivered');
  return {delivered:deliveries.length-failed,failed};
 }
-async function addOrder(sql,b,u){
+async function addOrder(sql,b,u,ctx){
  if(!/^[a-zA-Z0-9-]{16,80}$/.test(b.requestId||''))fail(400,'Некорректный номер заявки');
+ const [existing]=await sql`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(existing.length){const old=normalizeOrder(JSON.parse(existing[0].data));if(old.userId!==u.id)fail(409,'Повторный номер заявки');return old}const photos=await orderPhotos(b.photos,ctx,b.requestId,u);
  const result=await sql.begin(async tx=>{const [rows]=await tx`SELECT data FROM mid3dim_orders WHERE id=${b.requestId}`;if(rows.length){const old=JSON.parse(rows[0].data);if(old.userId!==u.id)fail(409,'Повторный номер заявки');return {order:old,created:false}}
- const c=await catalog(tx);const order=orderData(b,c,u);await tx`INSERT INTO mid3dim_orders (id,created,data) VALUES (${order.id},${order.date},${JSON.stringify(order)})`;return {order,created:true}});
+ const c=await catalog(tx);const order=orderData(b,c,u);order.photos=photos;await tx`INSERT INTO mid3dim_orders (id,created,data) VALUES (${order.id},${order.date},${JSON.stringify(order)})`;return {order,created:true}});
  if(result.created)await notifyNewOrder(result.order);
  return result.order;
 }
@@ -202,12 +328,18 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'0.9.4',ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.0',orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET')return respond(200,u);
  if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
- if(path==='/api/orders'&&method==='POST')return respond(201,{order:await addOrder(sql,parseBody(event),u)});
+ if(path==='/api/orders'&&method==='POST')return respond(201,{order:await addOrder(sql,parseBody(event),u,ctx)});
+ if(path==='/api/orders'&&method==='GET')return respond(200,{orders:await listMyOrders(sql,u)});
+ const privateMatch=/^\/api\/orders\/([A-Za-z0-9-]+)\/photos\/([a-f0-9]+\.jpg)$/.exec(path);
+ if(privateMatch&&method==='GET')return await getPrivatePhoto(sql,privateMatch[1],privateMatch[2],u,ctx);
+ const orderMatch=/^\/api\/orders\/([A-Za-z0-9-]+)$/.exec(path);
+ if(orderMatch&&method==='GET')return respond(200,{order:await readOrder(sql,orderMatch[1],u)});
+ if(orderMatch&&method==='PUT')return respond(200,{order:await changeOrder(sql,orderMatch[1],parseBody(event),u,ctx)});
  if(path==='/api/reviews'&&method==='POST'){
  const b=parseBody(event);if(b.story===true)assertAdmin(u);if(!b.story&&(!Number.isInteger(b.rating)||b.rating<1||b.rating>5))fail(400,'Укажите оценку');
  const review={id:uuid(),name:u.name,rating:b.story?5:b.rating,text:str(b.text,2000),story:b.story===true,photo:await image(b.photo,ctx),created:new Date().toISOString()};
@@ -216,10 +348,10 @@ async function handler(event,ctx){
  assertAdmin(u);
  if(path==='/api/admin'&&method==='GET'){const fin=await readState(sql,'finance');return respond(200,{orders:await listOrders(sql),finance:fin.value,financeRevision:fin.revision,stories:(await readState(sql,'stories')).value,storiesRevision:(await readState(sql,'stories')).revision,storySchema:2})}
  if(path.startsWith('/api/admin/state/')&&method==='PUT'){const section=path.split('/').pop();if(![...PUBLIC,'finance'].includes(section))fail(404,'Раздел не найден');return respond(200,await saveState(sql,section,parseBody(event),ctx))}
- if(path.startsWith('/api/admin/orders/')&&method==='PUT'){const id=path.split('/').pop(),b=parseBody(event);if(!STATUS.includes(b.status))fail(400,'Некорректный статус');const order=await sql.begin(async tx=>{const [rows]=await tx`SELECT data FROM mid3dim_orders WHERE id=${id}`;if(!rows.length)fail(404,'Заявка не найдена');const o=JSON.parse(rows[0].data);o.status=b.status;await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(o)} WHERE id=${id}`;return o});return respond(200,{order})}
+ if(path.startsWith('/api/admin/orders/')&&method==='PUT'){const id=path.split('/').pop(),input=parseBody(event);return respond(200,{order:await changeOrder(sql,id,input,u,ctx)})}
  if(path.startsWith('/api/admin/reviews/')&&method==='DELETE'){const id=path.split('/').pop();await sql`DELETE FROM mid3dim_reviews WHERE id=${id}`;return respond(200,{ok:true})}
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен'})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent};
 })();
