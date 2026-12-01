@@ -104,3 +104,28 @@ test('status change notifies customer and administrators without duplicates',asy
  const sent=[];const result=await notifyOrderEvent(o,{id:'42',is_admin:true},'status','Заказ в работе',async(method,body)=>sent.push(body),new Set(['42','77','43']));
  assert.deepEqual(sent.map(x=>x.chat_id).sort(),['42','43','77']);assert.equal(result.delivered,3);
 });
+
+test('lifetime stats count unique visitors including admins and historical buyers',()=>{
+ const {calculateStats}=require('./index.js');
+ const rows=[{userId:'43',status:'Заказ выдан'},{userId:'43',status:'Заказ в работе'},{userId:'77',status:'Завершено'},{userId:'99',status:'Заказ отменён'}];
+ assert.deepEqual(calculateStats(['42','42','43','55'],rows),{visitors:5,submitted:4,completed:2,active:1,returning:1,conversion:60});
+ assert.deepEqual(calculateStats([],[]),{visitors:0,submitted:0,completed:0,active:0,returning:0,conversion:0});
+});
+test('statistics enforce admin authorization before any database read',async()=>{
+ const {adminStats}=require('./index.js');
+ let accessed=false;await assert.rejects(()=>adminStats(()=>{accessed=true;throw Error('must not query')},{id:'43',is_admin:false}),e=>e.status===403);
+ assert.equal(accessed,false);
+});
+test('statistics read more than 500 orders and deduplicate visitors',async()=>{
+ const {adminStats,recordVisitor}=require('./index.js');
+ const visitors=new Set(['42','43']);
+ const orders=Array.from({length:601},(_,i)=>({id:String(i).padStart(4,'0'),data:JSON.stringify({userId:'43',status:'Заказ выдан'})}));
+ const sql=async(parts,...args)=>{
+  const q=parts.join('?');
+  if(q.includes('UPSERT')){visitors.add(args[0]);return [[]]}
+  const rows=q.includes('mid3dim_visitors')?[...visitors].sort().map(id=>({id})):orders;
+  return [rows.filter(r=>r.id>args[0]).slice(0,200)];
+ };
+ await recordVisitor(sql,{id:'42',is_admin:true});await recordVisitor(sql,{id:'42',is_admin:true});
+ assert.deepEqual(await adminStats(sql,{id:'42',is_admin:true}),{visitors:2,submitted:601,completed:601,active:0,returning:1,conversion:50});
+});

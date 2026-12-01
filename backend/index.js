@@ -42,6 +42,7 @@ async function database(){
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_orders (id Utf8 NOT NULL, created Utf8, data Utf8, PRIMARY KEY(id))`;
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_reviews (id Utf8 NOT NULL, created Utf8, data Utf8, PRIMARY KEY(id))`;
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_contacts (id Utf8 NOT NULL, phone Utf8, PRIMARY KEY(id))`;
+  await sql`CREATE TABLE IF NOT EXISTS mid3dim_visitors (id Utf8 NOT NULL, PRIMARY KEY(id))`;
   return sql;
  })().catch(e=>{dbPromise=null;throw e});
  return dbPromise;
@@ -157,6 +158,43 @@ async function saveState(sql,section,b,ctx){
 }
 async function catalog(sql){const result={},revisions={};for(const section of PUBLIC){const r=await readState(sql,section);if(!r)throw Error('Uninitialized');result[section]=r.value;revisions[section]=r.revision}return {...result,revisions}}
 async function listReviews(sql){const [rows]=await sql`SELECT data FROM mid3dim_reviews ORDER BY created DESC LIMIT 200`;return rows.map(r=>JSON.parse(r.data))}
+
+async function recordVisitor(sql,u){
+ await sql`UPSERT INTO mid3dim_visitors (id) VALUES (${u.id})`;
+}
+function calculateStats(visitorIds,orderRows){
+ const visitors=new Set(visitorIds.filter(id=>typeof id==='string'&&/^\d+$/.test(id))),customers=new Map();
+ let submitted=0,completed=0,active=0;
+ for(const raw of orderRows){
+  const o=normalizeOrder(raw);submitted++;
+  if(o.status==='Заказ выдан')completed++;
+  else if(o.status!=='Заказ отменён')active++;
+  const id=String(o.userId??'');
+  if(/^\d+$/.test(id)){visitors.add(id);customers.set(id,(customers.get(id)||0)+1)}
+ }
+ const returning=[...customers.values()].filter(n=>n>=2).length;
+ return {visitors:visitors.size,submitted,completed,active,returning,conversion:visitors.size?Math.round(customers.size/visitors.size*1000)/10:0};
+}
+async function adminStats(sql,u){
+ assertAdmin(u);
+ // Read all pages, not the existing admin order list limited to 500 entries.
+ // Include proven historical visitors from orders without inventing earlier anonymous visits.
+ const visitorIds=[],orderRows=[];
+ let cursor='';
+ for(;;){
+  const [rows]=await sql`SELECT id FROM mid3dim_visitors WHERE id > ${cursor} ORDER BY id LIMIT 200`;
+  for(const r of rows)visitorIds.push(r.id);
+  if(rows.length<200)break;cursor=rows[rows.length-1].id;
+ }
+ cursor='';
+ for(;;){
+  const [rows]=await sql`SELECT id,data FROM mid3dim_orders WHERE id > ${cursor} ORDER BY id LIMIT 200`;
+  for(const r of rows)orderRows.push(JSON.parse(r.data));
+  if(rows.length<200)break;cursor=rows[rows.length-1].id;
+ }
+ return calculateStats(visitorIds,orderRows);
+}
+
 async function listOrders(sql){const [rows]=await sql`SELECT data FROM mid3dim_orders ORDER BY created DESC LIMIT 500`;return rows.map(r=>normalizeOrder(JSON.parse(r.data)))}
 async function telegram(method,body){if(!process.env.TG_TOKEN)throw Error('Telegram not configured');const res=await fetch('https://api.telegram.org/bot'+process.env.TG_TOKEN+'/'+method,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal:AbortSignal.timeout(6000)});if(!res.ok)throw Error('Telegram HTTP '+res.status);const data=await res.json();if(!data.ok)throw Error('Telegram rejected request');return data.result}
 
@@ -329,10 +367,10 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.0',orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.1',build:16,statsSchema:1,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
- if(path==='/api/session'&&method==='GET')return respond(200,u);
+ if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
  if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
  if(path==='/api/orders'&&method==='POST')return respond(201,{order:await addOrder(sql,parseBody(event),u,ctx)});
  if(path==='/api/orders'&&method==='GET')return respond(200,{orders:await listMyOrders(sql,u)});
@@ -347,6 +385,7 @@ async function handler(event,ctx){
  await sql`INSERT INTO mid3dim_reviews (id,created,data) VALUES (${review.id},${review.created},${JSON.stringify(review)})`;return respond(201,{review});
  }
  assertAdmin(u);
+ if(path==='/api/admin/stats'&&method==='GET')return respond(200,await adminStats(sql,u));
  if(path==='/api/admin'&&method==='GET'){const fin=await readState(sql,'finance');return respond(200,{orders:await listOrders(sql),finance:fin.value,financeRevision:fin.revision,stories:(await readState(sql,'stories')).value,storiesRevision:(await readState(sql,'stories')).revision,storySchema:2})}
  if(path.startsWith('/api/admin/state/')&&method==='PUT'){const section=path.split('/').pop();if(![...PUBLIC,'finance'].includes(section))fail(404,'Раздел не найден');return respond(200,await saveState(sql,section,parseBody(event),ctx))}
  if(path.startsWith('/api/admin/orders/')&&method==='PUT'){const id=path.split('/').pop(),input=parseBody(event);return respond(200,{order:await changeOrder(sql,id,input,u,ctx)})}
@@ -354,5 +393,5 @@ async function handler(event,ctx){
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен'})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor};
 })();
