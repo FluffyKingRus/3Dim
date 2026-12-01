@@ -1,0 +1,157 @@
+"use strict";
+(function(){
+const params=new URLSearchParams(location.search);
+const base='https://d5d41j9qs7563hjr83ge.wnq2w1o5.apigw.yandexcloud.net/api';
+const tg=window.Telegram?.WebApp;
+let identity=null,revisions={},requestId=null,orderBusy=false,reviewBusy=false,myOrders=[],orderSchema=false,photoDraft=[],photoBusy=false,orderDraft=null;
+const busySections=new Set();
+const liveStatus=$('liveStatus');
+const oldModal=modal,oldOpenService=openService,oldOpenProduct=openProduct,oldSwitchTab=switchTab,oldOpenReview=openReview,oldShowOrders=showOrders,oldShowFinance=showFinance;
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+async function api(path,method='GET',data,auth=true){
+ const headers={};if(data!==undefined)headers['Content-Type']='application/json';
+ if(auth){if(!tg?.initData)throw Error('Откройте приложение через @mid3dim_bot');headers['X-Telegram-Init-Data']=tg.initData}
+ const response=await fetch(base+path,{method,headers,body:data===undefined?undefined:JSON.stringify(data),cache:'no-store',signal:AbortSignal.timeout(25000)});
+ const result=await response.json().catch(()=>({}));
+ if(!response.ok){const e=new Error(result.error||'Не удалось связаться с сервером');e.status=response.status;throw e}
+ return result;
+}
+function showError(e){notify(e?.message||'Сервис временно недоступен')}
+function adaptStories(list){if(list.some(s=>s.id==='story-about'))return list;const map=new Map(list.map(s=>[s.id,s]));const first=defaultStories[0];map.set(first.id,first);const repair=map.get('story-repair');if(repair?.title==='Сломалась техника?')map.set(repair.id,{...repair,title:'Сломалась деталь?'});return [...defaultStories.filter(s=>map.has(s.id)).map(s=>map.get(s.id)),...list.filter(s=>!defaultStories.some(d=>d.id===s.id))]}
+function refreshPublic(c){services=c.services;products=c.products;works=c.works;header=c.header;reviews=c.reviews;if(Array.isArray(c.stories))stories=c.storySchema===2?c.stories:adaptStories(c.stories);Object.assign(revisions,c.revisions);applyHeader();renderCatalog();renderStock();renderWorks();renderReviews()}
+async function refreshAdmin(){if(!identity?.is_admin)return;const a=await api('/admin');orders=a.orders;finance=a.finance;revisions.finance=a.financeRevision;if(Array.isArray(a.stories)&&a.storiesRevision){stories=adaptStories(a.stories);revisions.stories=a.storiesRevision;storiesReady=a.storySchema===2;if(storiesReady)stories=a.stories;renderStories()}updateCount();updateAdminNet()}
+function applyIdentity(){admin=identity?.is_admin===true;editMode=false;$('adminBar').hidden=!admin;$('adminTab').hidden=!admin;$('storyBtn').hidden=!admin;$('addWorkBtn').hidden=!admin;renderReviews();renderWorks();updateCount()}
+function replaceValue(target,source){if(Array.isArray(target)&&Array.isArray(source)){target.splice(0,target.length,...source)}else{for(const k of Object.keys(target))delete target[k];Object.assign(target,source)}}
+save=async function(section,next){
+ if(!admin||!identity?.is_admin){notify('Нет прав администратора');return false}
+ if(busySections.has(section)){notify('Сохранение уже выполняется');return false}
+ busySections.add(section);
+ try{
+  if(section==='orders'){
+   const changes=next.filter(o=>orders.find(x=>x.id===o.id)?.status!==o.status);
+   if(changes.length!==1)throw Error('Некорректное обновление заявки');
+   await api('/admin/orders/'+encodeURIComponent(changes[0].id),'PUT',{status:changes[0].status});
+  }else if(section==='reviews'){
+   const removed=reviews.filter(o=>!next.some(x=>x.id===o.id));
+   if(removed.length!==1)throw Error('Некорректное изменение публикаций');
+   await api('/admin/reviews/'+encodeURIComponent(removed[0].id),'DELETE');
+  }else{
+   const result=await api('/admin/state/'+encodeURIComponent(section),'PUT',{value:next,revision:revisions[section]});
+   revisions[section]=result.revision;replaceValue(next,result.value);
+  }
+  return true;
+ }catch(e){showError(e);return false}finally{busySections.delete(section)}
+};
+modal=function(title,body,footer){
+ body=body.replace('В браузере укажите номер вручную. Заявка сохранится в демо-режиме на этом устройстве.','Номер нужен мастеру для связи по заявке. Оплата после согласования.').replace('В демо заявка сохраняется на этом устройстве. Оплата не производится.','Номер нужен мастеру для связи по заявке. Оплата после согласования.').replace('Публикация в макете видна только в этом браузере.','Отзыв будет опубликован в общей ленте.');
+ oldModal(title,body,footer);
+};
+toggleAdmin=function(){if(identity?.is_admin)switchTab(currentTab==='admin'?customerTab:'admin')};
+switchTab=function(t){oldSwitchTab(t);if(t==='admin'&&admin)refreshAdmin().catch(showError)};
+openService=function(i){requestId=crypto.randomUUID();resetOrderDraft();oldOpenService(i)};
+openProduct=function(i){requestId=crypto.randomUUID();resetOrderDraft();oldOpenProduct(i);if(activeProduct===i&&products[i]?.available)enhanceOrderForm(products[i].title,true)};
+sharePhone=function(){
+ if(!identity){notify('Откройте приложение через @mid3dim_bot');return}
+ if(!tg?.requestContact||!tg.isVersionAtLeast?.('6.9')){$('phoneInput')?.focus();notify('Введите телефон вручную');return}
+ try{tg.requestContact(async ok=>{
+  if(!ok){notify('Можно ввести номер вручную');return}
+  for(let i=0;i<6;i++){try{const c=await api('/contact');if(c.phone&&$('phoneInput')){$('phoneInput').value=c.phone;notify('Номер получен');return}}catch{}await pause(800)}
+  notify('Не удалось получить номер. Введите его вручную');
+ })}catch{$('phoneInput')?.focus();notify('Введите номер вручную')}
+};
+
+const orderStatuses=['Заказ в обработке','Изменилась цена','Уточняем детали','Заказ в работе','Заказ готов','Заказ отправлен','Заказ выдан','Заказ отменён'];
+const terminal=o=>['Заказ выдан','Заказ отменён'].includes(o.status);
+const orderLabel=o=>o.productName||o.title;
+const safeId=id=>/^[a-zA-Z0-9-]{1,80}$/.test(id)?id:'';
+const qid=id=>"'"+safeId(id)+"'";
+const shortId=o=>o.id.slice(0,8).toUpperCase();
+const dateLabel=v=>v?new Date(v.length===10?v+'T12:00:00+07:00':v).toLocaleDateString('ru-RU',{day:'numeric',month:'long',year:'numeric',timeZone:'Asia/Krasnoyarsk'}):'Не указан';
+function resetOrderDraft(){orderDraft=null;photoDraft=[];photoBusy=false}
+function deliveryFields(v={},prefix='ord'){
+ const method=v.method||'pickup';
+ return '<div class="order-form-method"><label><input type="radio" name="'+prefix+'method" value="pickup" '+(method==='pickup'?'checked':'')+' onchange="orderDeliveryToggle(\''+prefix+'\')"> Самовывоз</label><label><input type="radio" name="'+prefix+'method" value="delivery" '+(method==='delivery'?'checked':'')+' onchange="orderDeliveryToggle(\''+prefix+'\')"> Доставка</label></div><div class="order-delivery-fields" id="'+prefix+'delivery" '+(method==='pickup'?'hidden':'')+'>'+field('Служба доставки',prefix+'service',v.service||'','text','maxlength="100" placeholder="СДЭК, Ozon, Авито…"')+field('ФИО получателя',prefix+'recipient',v.recipient||'','text','maxlength="200"')+area('Адрес или ПВЗ',prefix+'address',v.address||'','maxlength="500"')+field('Почтовый индекс',prefix+'postcode',v.postcode||'','text','maxlength="30"')+'</div>'
+}
+function getDelivery(prefix){const method=document.querySelector('input[name="'+prefix+'method"]:checked')?.value||'pickup';return method==='pickup'?{method}:{method,service:$(prefix+'service').value.trim(),recipient:$(prefix+'recipient').value.trim(),address:$(prefix+'address').value.trim(),postcode:$(prefix+'postcode').value.trim()}}
+window.orderDeliveryToggle=function(prefix){const el=$(prefix+'delivery');el.hidden=getDelivery(prefix).method==='pickup';for(const f of el.querySelectorAll('input,textarea'))f.required=!el.hidden};
+function photoControls(){return '<label class="field">Фотографии · до 5 шт.<input type="file" id="orderPhotoInput" accept="image/*" multiple onchange="addOrderPhotos(this)"></label><div id="orderPhotoPreview" class="order-photo-grid"></div><p id="photoStatus" class="order-form-status"></p>'}
+function renderPhotoDraft(){const p=$('orderPhotoPreview');if(p)p.innerHTML=photoDraft.map((s,i)=>'<div class="order-photo"><img src="'+esc(s)+'" alt="Фото '+(i+1)+'"><button type="button" aria-label="Удалить фото" onclick="removeOrderPhoto('+i+')">×</button></div>').join('');const status=$('photoStatus');if(status)status.textContent=photoBusy?'Обрабатываем фотографии…':photoDraft.length+'/5'}
+window.removeOrderPhoto=i=>{photoDraft.splice(i,1);renderPhotoDraft()};
+async function compressPhoto(f){if(!f.type.startsWith('image/')||f.size>20*1024*1024)throw Error('Выберите изображение до 20 МБ');const url=URL.createObjectURL(f);try{const img=new Image();await new Promise((resolve,reject)=>{img.onload=resolve;img.onerror=()=>reject(Error('Не удалось открыть фото'));img.src=url});const canvas=document.createElement('canvas'),ctx=canvas.getContext('2d');let max=1100;for(let attempt=0;attempt<8;attempt++){const scale=Math.min(1,max/Math.max(img.width,img.height));canvas.width=Math.max(1,Math.round(img.width*scale));canvas.height=Math.max(1,Math.round(img.height*scale));ctx.fillStyle='#fff';ctx.fillRect(0,0,canvas.width,canvas.height);ctx.drawImage(img,0,0,canvas.width,canvas.height);const data=canvas.toDataURL('image/jpeg',.75);if(data.length<260000)return data;max=Math.round(max*.76)}throw Error('Не удалось уменьшить фото')}finally{URL.revokeObjectURL(url)}}
+window.addOrderPhotos=async input=>{if(photoBusy)return;const files=[...input.files].slice(0,5-photoDraft.length);if(!files.length)return;photoBusy=true;const target=$('orderPhotoPreview');renderPhotoDraft();try{for(const f of files){const data=await compressPhoto(f);if($('orderPhotoPreview')!==target)return;photoDraft.push(data);renderPhotoDraft()}}catch(e){showError(e)}finally{photoBusy=false;input.value='';renderPhotoDraft()}};
+function enhanceOrderForm(name,fixed){const form=$('orderForm');if(!form)return;const draft=orderDraft||{name,comment:'',phone:serviceDraft?.phone||'',delivery:{method:'pickup'}};form.innerHTML=field('Название изделия','productName',draft.name,'text','required maxlength="150"')+area('Описание изделия','comment',draft.comment,'required maxlength="2000" placeholder="Размер, материал, цвет, пожелания…"')+photoControls()+'<div class="order-detail-section"><h3>Способ получения</h3>'+deliveryFields(draft.delivery)+'</div><button type="button" class="secondary" onclick="sharePhone()">☎ Поделиться номером</button>'+field('Телефон для связи','phoneInput',draft.phone,'tel','required autocomplete="tel" placeholder="+7 (___) ___-__-__"')+'<p class="sub">Стоимость доставки согласовывается отдельно. Оплата после согласования. Данные доступны только вам и администраторам.</p>';window.orderDeliveryToggle('ord');renderPhotoDraft()}
+const originalRenderServiceStep=renderServiceStep;
+renderServiceStep=function(){originalRenderServiceStep();if(serviceStep===2&&activeService!==null)enhanceOrderForm(services[activeService].title,false)};
+const originalPrev=prevServiceStep;
+prevServiceStep=function(){orderDraft={name:$('productName').value,comment:$('comment').value,phone:$('phoneInput').value,delivery:getDelivery('ord')};originalPrev()};
+submitOrder=async function(){
+ if(!identity)return notify('Откройте приложение через @mid3dim_bot');
+ if(!orderSchema)return notify('Обновление сервера ещё не завершено. Попробуйте позже.');
+ if(orderBusy||photoBusy||activeService===null&&activeProduct===null)return;
+ const fixed=activeProduct!==null,item=fixed?products[activeProduct]:services[activeService];if(!item)return;
+ const phone=$('phoneInput').value.trim(),comment=$('comment').value.trim(),productName=$('productName').value.trim(),delivery=getDelivery('ord');
+ if(!productName||!comment)return notify('Укажите название и описание изделия');
+ if(phone.replace(/\D/g,'').length<10)return notify('Укажите действительный телефон');
+ if(delivery.method==='delivery'&&Object.values(delivery).some(v=>!v))return notify('Заполните данные доставки');
+ const data={requestId:requestId||crypto.randomUUID(),fixed,itemId:item.id,options:fixed?[]:[...selection],phone,comment,productName,delivery,photos:photoDraft};requestId=data.requestId;
+ orderBusy=true;const btn=document.querySelector('#modalFooter button[type=submit]');if(btn)btn.disabled=true;
+ try{const {order}=await api('/orders','POST',data);myOrders=[order,...myOrders.filter(o=>o.id!==order.id)];renderMyOrders();closeModal();resetOrderDraft();modal('Заявка принята','<div class="empty"><h3>Спасибо за заказ!</h3><p>Статус появится под сторисами. Мастер свяжется с вами для согласования.</p><strong>'+esc(order.fixed?'':'от ')+money(order.price)+'</strong></div>','<button class="primary" onclick="closeModal();switchTab(\'catalog\')">К моим заказам</button>');requestId=null;if(admin)refreshAdmin().catch(()=>{})}catch(e){showError(e)}finally{orderBusy=false;if(btn)btn.disabled=false}
+};
+function priceView(o){if(o.pendingPrice&&o.status==='Изменилась цена'){const p=o.pendingPrice,delta=p.new-p.old;return '<div class="track-price"><del>'+money(p.old)+'</del><b>'+money(p.new)+'</b><span class="track-delta '+(delta>0?'plus':'minus')+'">'+(delta>0?'+':'−')+money(Math.abs(delta))+'</span></div>'+(p.reason?'<p class="sub">'+esc(p.reason)+'</p>':'')}return '<div class="track-price"><b>'+money(o.price)+'</b>'+(o.discount?'<span class="track-delta minus">Скидка '+money(o.discount.amount)+'</span>':'')+'</div>'}
+function progressView(o){if(!o.productionStart||!o.plannedEnd)return '<p class="sub">Плановый срок уточняется</p>';const start=Date.parse(o.productionStart),end=Date.parse(o.plannedEnd+'T23:59:59+07:00'),now=Date.now(),p=end>start?Math.max(0,Math.min(100,Math.round((now-start)/(end-start)*100))):0;return '<div class="track-progress"><span style="width:'+p+'%"></span></div><div class="track-dates"><span>'+esc(dateLabel(o.productionStart))+'</span><span>'+esc(dateLabel(o.plannedEnd))+'</span></div><button class="secondary" onclick="showOrderDetail('+qid(o.id)+')">'+(now>end?'Срок изготовления уточняется':'Плановая готовность: '+esc(dateLabel(o.plannedEnd)))+'</button><span class="sub">Прогресс по времени, не степень готовности</span>'}
+function actionButtons(o){const id=qid(o.id);switch(o.status){case 'Изменилась цена':return '<div class="track-actions"><button class="primary" onclick="customerOrderAction('+id+',\'acceptPrice\')">Согласовано</button><button class="secondary" onclick="customerOrderAction('+id+',\'rejectPrice\')">Отменить</button></div>';case 'Уточняем детали':return '<p class="sub">'+esc(o.question||'Мастер ожидает ответа')+'</p><button class="primary" onclick="showOrderChat('+id+')">Ответить</button>';case 'Заказ в работе':return progressView(o);case 'Заказ готов':return '<div class="track-actions"><a class="secondary" href="tel:+79082015560">Связаться</a><button class="primary" onclick="showOrderDelivery('+id+')">'+(o.delivery?.method==='pickup'?'Получение':'Доставка')+'</button></div>';case 'Заказ отправлен':return '<div><span class="sub">Служба доставки</span><b style="display:block">'+esc(o.shipping?.service||'Уточняется')+'</b><p>Трек-код: '+esc(o.shipping?.track||'Уточняется')+'</p>'+(o.shipping?.track?'<button class="secondary" onclick="copyTrack('+id+')">Скопировать трек-код</button>':'')+(o.shipping?.url&&/^https:\/\//i.test(o.shipping.url)?'<a target="_blank" rel="noopener noreferrer" href="'+esc(o.shipping.url)+'">Отследить заказ ↗</a>':'')+'</div>';case 'Заказ выдан':return '<button class="secondary" onclick="closeModal();openReview(false)">Оставить отзыв</button>';case 'Заказ отменён':return '<p class="sub">'+esc(o.cancelReason||'Заказ отменён')+'</p>';default:return '<button class="secondary" onclick="showOrderDetail('+id+')">Просмотр заявки</button>'}}
+function renderMyOrders(){const panel=$('myOrdersPanel');if(!panel)return;const active=myOrders.filter(o=>!terminal(o)),archived=myOrders.filter(terminal);panel.hidden=!identity||(!active.length&&!archived.length);if(panel.hidden)return;const prev=$('orderRail')?.scrollLeft||0;panel.innerHTML='<div class="my-order-head"><h3>Мои заказы</h3><span class="sub">'+active.length+' активных</span></div>'+(active.length?'<div class="order-rail" id="orderRail">'+active.map(o=>'<article class="tracking-card"><div class="track-top"><span class="sub">ЗАКАЗ № '+esc(shortId(o))+'</span><button class="order-history-link" onclick="showOrderDetail('+qid(o.id)+')">Подробнее ›</button></div><h3>'+esc(orderLabel(o))+'</h3><div class="track-status '+(o.status==='Заказ готов'?'done':'')+'">'+esc(o.status)+'</div>'+priceView(o)+actionButtons(o)+'</article>').join('')+'</div>':'')+(active.length>1?'<div class="track-dots" id="orderDots">'+active.map((_,i)=>'<button aria-label="Заказ '+(i+1)+'" class="'+(i===0?'on':'')+'" onclick="scrollOrder('+i+')"></button>').join('')+'</div>':'')+(archived.length?'<button class="order-history-link" onclick="showOrderHistory()">История заказов · '+archived.length+'</button>':'');const rail=$('orderRail');if(rail){rail.scrollLeft=prev;rail.addEventListener('scroll',()=>{const dots=$('orderDots');if(!dots)return;const i=Math.round(rail.scrollLeft/(rail.clientWidth+10));[...dots.children].forEach((el,j)=>el.classList.toggle('on',i===j))},{passive:true})}}
+window.scrollOrder=i=>{const rail=$('orderRail');rail?.scrollTo({left:i*(rail.clientWidth+10),behavior:'smooth'})};
+async function refreshMine(){if(!identity||!orderSchema)return;const result=await api('/orders');myOrders=result.orders;renderMyOrders()}
+function lookupOrder(id){return myOrders.find(o=>o.id===id)||orders.find(o=>o.id===id)}
+window.copyTrack=async id=>{const v=lookupOrder(id)?.shipping?.track;if(!v)return;try{await navigator.clipboard.writeText(v);notify('Трек-код скопирован')}catch{modal('Трек-код',field('Скопируйте код','trackCopy',v))}};
+function photoMarkup(photos){return photos?.length?'<div class="order-photo-grid">'+photos.map(p=>'<div class="order-photo" data-private-photo="'+esc(p.key)+'">Фото…</div>').join('')+'</div>':''}
+async function loadPrivatePhotos(id){const els=[...document.querySelectorAll('[data-private-photo]')];await Promise.allSettled(els.map(async el=>{try{const p=await api('/orders/'+id+'/photos/'+encodeURIComponent(el.dataset.privatePhoto));if(el.isConnected&&/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p.data))el.innerHTML='<img alt="Фото заказа" src="'+esc(p.data)+'">'}catch{if(el.isConnected)el.textContent='Фото недоступно'}}))}
+function deliverySummary(o){const v=o.delivery||{method:'pickup'};return v.method==='pickup'?'Самовывоз':esc([v.service,v.recipient,v.address,v.postcode].filter(Boolean).join(' · '))}
+function orderList(list,mode){return list.length?list.map(o=>'<button class="order-list-item" onclick="showOrderDetail('+qid(o.id)+','+(mode==='admin')+')"><span class="sub">№ '+esc(shortId(o))+' · '+esc(dateLabel(o.date))+'</span><b>'+esc(orderLabel(o))+'</b><span class="track-status">'+esc(o.status)+'</span><p class="sub">'+money(o.price)+'</p></button>').join(''):'<div class="empty">Заказов пока нет</div>'}
+window.showOrderHistory=()=>modal('История заказов',orderList(myOrders.filter(terminal),'client'),'<button class="secondary" onclick="closeModal()">Закрыть</button>');
+async function freshOrder(id){if(!safeId(id))throw Error('Заказ не найден');const {order}=await api('/orders/'+id);return order}
+function detailBody(o){return '<div class="track-top"><span class="sub">№ '+esc(shortId(o))+'</span><span class="track-status">'+esc(o.status)+'</span></div><h3>'+esc(orderLabel(o))+'</h3>'+priceView(o)+'<div class="order-detail-section"><h3>Описание</h3><p>'+esc(o.comment||'')+'</p><p class="sub">'+esc(o.category||o.title)+' · '+esc((o.options||[]).join(', ')||'Без дополнительных услуг')+'</p>'+photoMarkup(o.photos)+'</div><div class="order-detail-section"><h3>Получение</h3><p>'+deliverySummary(o)+'</p><p>Телефон: '+esc(o.phone)+'</p>'+(o.deliveryConfirmedAt?'<span class="sub">Данные подтверждены '+esc(dateLabel(o.deliveryConfirmedAt))+'</span>':'')+'</div>'}
+function historyMarkup(o){return '<div class="order-detail-section"><h3>История изменений</h3>'+[...(o.history||[])].reverse().map(e=>'<div class="order-history-event"><b>'+esc(e.event)+'</b><div>'+esc(e.detail||'')+'</div><span class="sub">'+esc(dateLabel(e.at))+' · '+esc(e.actorName||(e.actor==='admin'?'Администратор':'Клиент'))+'</span></div>').join('')+'</div>'}
+window.showOrderDetail=async(id,asAdmin=false)=>{try{const o=await freshOrder(id);const managed=asAdmin&&admin;const idArg=qid(id);const management=managed?'<div class="order-detail-section"><h3>Управление заказом</h3><div class="order-detail-buttons">'+[['status','Изменить статус'],['price','Изменить цену'],['discount','Скидка'],['deadline','Плановый срок'],['question','Уточнить детали'],['shipping','Отправление']].map(([k,label])=>'<button class="secondary" onclick="editOrderAction('+idArg+',\''+k+'\')">'+label+'</button>').join('')+'<button class="secondary" onclick="showOrderChat('+idArg+',true)">Обсуждение</button><button class="secondary" onclick="showOrderDelivery('+idArg+',true)">Получение</button></div></div>':'<div class="order-detail-section">'+(o.status==='Заказ в работе'?progressView(o):o.status==='Заказ в обработке'?'':actionButtons(o))+'<button class="secondary" onclick="showOrderChat('+idArg+')">Обсуждение заказа</button></div>';modal(managed?'Управление заказом':'Мой заказ',detailBody(o)+management+historyMarkup(o),'<button class="secondary" onclick="'+(managed?'showOrders()':'closeModal()')+'">Назад</button>');loadPrivatePhotos(id)}catch(e){showError(e)}};
+async function applyOrderAction(id,action,data={},asAdmin=false,revision=null,after='detail'){if(orderBusy||photoBusy)return;orderBusy=true;try{const o=revision?{revision}:await freshOrder(id);const result=await api('/orders/'+id,'PUT',{...data,action,revision:o.revision});myOrders=myOrders.map(x=>x.id===id?result.order:x);orders=orders.map(x=>x.id===id?result.order:x);renderMyOrders();updateCount();notify('Заказ обновлён');if(after==='chat')await window.showOrderChat(id,asAdmin);else await window.showOrderDetail(id,asAdmin);return true}catch(e){showError(e);return false}finally{orderBusy=false}}
+window.customerOrderAction=async(id,action)=>{if(action==='rejectPrice'&&!confirm('Отменить заказ?'))return;const cached=lookupOrder(id);if(!cached)return;await applyOrderAction(id,action,{},false,cached.revision)};
+window.showOrderDelivery=async(id,asAdmin=false)=>{try{const o=await freshOrder(id);if(!asAdmin&&o.status!=='Заказ готов')return notify('Доступно после готовности заказа');modal('Данные получения','<form id="deliveryForm">'+deliveryFields(o.delivery,'edit')+'<p class="sub">Подтвердите данные или внесите изменения. Мастер получит уведомление.</p></form>','<button class="primary" onclick="saveOrderDelivery('+qid(id)+','+Boolean(asAdmin&&admin)+',\''+esc(o.revision)+'\')">Подтвердить данные</button>');window.orderDeliveryToggle('edit')}catch(e){showError(e)}};
+window.saveOrderDelivery=(id,asAdmin,rev)=>{const delivery=getDelivery('edit');if(delivery.method==='delivery'&&Object.values(delivery).some(v=>!v))return notify('Заполните данные доставки');return applyOrderAction(id,'delivery',{delivery},asAdmin,rev)};
+window.showOrderChat=async(id,asAdmin=false)=>{try{const o=await freshOrder(id);photoDraft=[];const messages=(o.messages||[]).map(m=>'<div class="order-chat-message '+(m.actor===(asAdmin?'admin':'client')?'mine':'')+'"><span class="sub">'+esc(m.name||(m.actor==='admin'?'Мастер':'Клиент'))+' · '+esc(new Date(m.at).toLocaleString('ru-RU'))+'</span><p>'+esc(m.text)+'</p>'+photoMarkup(m.photos)+'</div>').join('');modal('Обсуждение № '+shortId(o),messages||'<p class="sub">Сообщений пока нет</p>',terminal(o)?'<button class="secondary" onclick="showOrderDetail('+qid(id)+','+asAdmin+')">Назад</button>':'<div>'+area('Сообщение','orderMessage','','maxlength="2000"')+photoControls()+'<button class="primary" onclick="sendOrderMessage('+qid(id)+','+asAdmin+',\''+esc(o.revision)+'\')">Отправить</button></div>');renderPhotoDraft();loadPrivatePhotos(id)}catch(e){showError(e)}};
+window.sendOrderMessage=(id,asAdmin,rev)=>{const text=$('orderMessage').value.trim();if(!text&&!photoDraft.length)return notify('Введите сообщение или добавьте фото');return applyOrderAction(id,'message',{text,photos:photoDraft},asAdmin,rev,'chat')};
+window.editOrderAction=async(id,action)=>{if(!admin)return;try{const o=await freshOrder(id);photoDraft=[];let form='';if(action==='status'){form='<label class="field">Статус<select id="orderStatusSelect" onchange="statusFields()">'+orderStatuses.map(s=>'<option '+(s===o.status?'selected':'')+'>'+esc(s)+'</option>').join('')+'</select></label><div id="statusExtra"></div>'}else if(action==='price')form=field('Новая стоимость, ₽','newPrice',o.pendingPrice?.new??o.price,'number','min="0" step=".01"')+area('Причина изменения','actionReason');else if(action==='discount')form='<label class="field">Вид скидки<select id="discountKind"><option value="percent">Проценты</option><option value="amount">Рубли</option></select></label>'+field('Размер скидки','discountValue',o.discount?.value||0,'number','min="0" step=".01"')+'<p class="sub">Стоимость до скидки: '+money(o.basePrice??o.price)+'</p>';else if(action==='deadline')form=field('Плановая дата','plannedEnd',o.plannedEnd||'','date')+area('Причина переноса','actionReason');else if(action==='question')form=area('Вопрос клиенту','orderMessage','','maxlength="2000"')+photoControls();else if(action==='shipping')form=shippingFields(o);modal('Управление заказом',form,'<button class="primary" onclick="saveOrderAction('+qid(id)+',\''+action+'\',\''+esc(o.revision)+'\')">Сохранить</button><button class="secondary" onclick="showOrderDetail('+qid(id)+',true)">Назад</button>');if(action==='status'){window.statusDraft=o;window.statusFields()}if(action==='question')renderPhotoDraft()}catch(e){showError(e)}};
+function shippingFields(o){return field('Служба доставки','shipService',o.shipping?.service||o.delivery?.service||'','text','maxlength="100"')+field('Трек-код','shipTrack',o.shipping?.track||'','text','maxlength="160"')+field('Ссылка отслеживания (необязательно)','shipUrl',o.shipping?.url||'','url','maxlength="500"')}
+window.statusFields=()=>{const s=$('orderStatusSelect').value,o=window.statusDraft;let extra='';if(s==='Заказ в работе')extra=field('Плановая дата готовности','plannedEnd',o.plannedEnd||'','date');else if(s==='Заказ отправлен')extra=shippingFields(o);else if(s==='Заказ отменён')extra=area('Причина отмены','actionReason');else if(s==='Изменилась цена')extra=field('Новая стоимость, ₽','newPrice',o.price,'number','min="0" step=".01"')+area('Причина изменения','actionReason');else if(s==='Уточняем детали')extra=area('Вопрос клиенту','orderMessage','','maxlength="2000"')+photoControls();$('statusExtra').innerHTML=extra;if(s==='Уточняем детали')renderPhotoDraft()};
+window.saveOrderAction=(id,action,rev)=>{let data={};if(action==='status'){const status=$('orderStatusSelect').value;if(status==='Изменилась цена')action='price';else if(status==='Уточняем детали')action='question';else {data.status=status;if(status==='Заказ в работе')data.plannedEnd=$('plannedEnd').value;if(status==='Заказ отменён')data.reason=$('actionReason').value;if(status==='Заказ отправлен')Object.assign(data,{service:$('shipService').value,track:$('shipTrack').value,url:$('shipUrl').value})}}if(action==='price'){data={price:Number($('newPrice').value),reason:$('actionReason').value};if(!$('newPrice').value)return notify('Укажите цену')}if(action==='discount')data={kind:$('discountKind').value,value:Number($('discountValue').value)};if(action==='deadline')data={plannedEnd:$('plannedEnd').value,reason:$('actionReason').value};if(action==='question')data={text:$('orderMessage').value,photos:photoDraft};if(action==='shipping')data={service:$('shipService').value,track:$('shipTrack').value,url:$('shipUrl').value};return applyOrderAction(id,action,data,true,rev)};
+
+openReview=function(story){
+ if(!identity){notify('Откройте приложение через @mid3dim_bot');return}
+ oldOpenReview(story);const name=$('reviewName');if(name){name.value=identity.name;name.readOnly=true}
+};
+submitReview=async function(story){
+ if(!identity||story&&!admin||reviewBusy)return;
+ const text=$('reviewText').value.trim();if(!text){notify('Заполните отзыв');return}
+ reviewBusy=true;const btn=$('publishReview');if(btn)btn.disabled=true;
+ try{const {review}=await api('/reviews','POST',{text,rating,story,photo:photoData});reviews=[review,...reviews];closeModal();switchTab('reviews');notify('Публикация добавлена')}
+ catch(e){showError(e)}finally{reviewBusy=false;if(btn)btn.disabled=false}
+};
+showOrders=async function(){if(!admin)return;if(!orderSchema)return notify('Обновление сервера ещё не завершено');try{await refreshAdmin();modal('Заявки клиентов',orderList(orders,'admin'),'<button class="secondary" onclick="closeModal()">Закрыть</button>')}catch(e){showError(e)}};
+showFinance=function(kind=financeTab){if(!admin)return;oldShowFinance(kind)};
+async function start(){
+ try{
+  liveStatus.textContent='Загружаем витрину 3Dim…';
+  admin=false;finance=[];orders=[];reviews=[];
+  const c=await api('/catalog','GET',undefined,false);refreshPublic(c);orderSchema=c.orderSchema===2;
+  if(tg?.initData){
+   try{identity=await api('/session');applyIdentity();if(admin)await refreshAdmin();if(orderSchema)await refreshMine()}
+   catch(e){identity=null;applyIdentity();notify('Не удалось подтвердить сессию Telegram. Откройте приложение заново.')}
+  }else applyIdentity();
+  for(const note of document.querySelectorAll('#catalogSection .note,#stockSection .note'))note.textContent=note.closest('#catalogSection')?'Итоговая цена зависит от размера, материала и сложности изделия.':'Наличие подтверждается мастером перед покупкой.';
+  const adminIntro=document.querySelector('#adminSection .studio-intro p');if(adminIntro)adminIntro.textContent='Данные синхронизируются с сервером.';
+  const adminKicker=document.querySelector('#adminSection .kicker');if(adminKicker)adminKicker.textContent='WORKSPACE / 3DIM';
+  document.documentElement.classList.add('live-ready');fitSlogan();liveStatus.hidden=true;tg?.ready();tg?.expand();if(identity&&params.get('order')){await window.showOrderDetail(params.get('order'),admin&&params.get('section')==='admin')}else if(admin&&params.get('section')==='admin'){switchTab('admin');if(params.get('view')==='orders')await showOrders()}if(identity&&orderSchema){setInterval(()=>{if(!document.hidden)refreshMine().catch(()=>{})},30000)}
+ }catch(e){liveStatus.innerHTML='<div>Не удалось загрузить каталог.</div><p>Попробуйте ещё раз.</p><button class="primary" onclick="location.reload()">Повторить</button>';tg?.ready()}
+}
+start();
+})();
