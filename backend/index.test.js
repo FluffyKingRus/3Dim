@@ -71,3 +71,36 @@ test('information story fields validate without service binding, migration prese
  assert.equal(upgraded[1].title,'Сломалась деталь?');assert.equal(upgraded[1].desc,'Свой текст');assert.equal(upgraded[1].visible,false);assert.equal(upgraded[7].id,'custom');
  assert.deepEqual(upgradeStories(upgraded),upgraded);
 });
+
+test('order lifecycle: arbitrary statuses, price approval and discount preserve production start',()=>{
+ const {transitionOrder}=require('./index.js');
+ const admin={id:'42',is_admin:true,name:'Admin'},client={id:'43',is_admin:false};
+ let o=orderData(req,cat,client);
+ const apply=(action,body,actor=admin,now='2026-12-02T10:00:00Z')=>{o=transitionOrder(o,{action,revision:o.revision,...body},actor,now).order;return o};
+ apply('status',{status:'Заказ в работе',plannedEnd:'2026-12-07'});
+ const start=o.productionStart;
+ apply('price',{price:4000,reason:'Материал'});assert.equal(o.status,'Изменилась цена');assert.equal(o.price,3000);
+ apply('acceptPrice',{},client);assert.equal(o.status,'Заказ в работе');assert.equal(o.price,4000);assert.equal(o.productionStart,start);
+ apply('discount',{kind:'percent',value:10});assert.equal(o.price,3600);
+ apply('discount',{kind:'amount',value:500});assert.equal(o.price,3500);
+ apply('deadline',{plannedEnd:'2026-12-10'});assert.equal(o.productionStart,start);assert.equal(o.plannedEnd,'2026-12-10');
+ apply('question',{text:'Размер?'});apply('message',{text:'20 см'},client);assert.equal(o.status,'Заказ в работе');
+ apply('status',{status:'Заказ отправлен',service:'СДЭК',track:'12345'});assert.equal(o.shipping.track,'12345');
+ apply('status',{status:'Заказ готов'});
+ apply('delivery',{delivery:{method:'delivery',service:'Авито',recipient:'Test',address:'Test',postcode:'123456'}},client);assert.equal(o.delivery.service,'Авито');
+ apply('status',{status:'Заказ отменён',reason:'Отмена'});apply('status',{status:'Заказ в обработке'});assert.equal(o.status,'Заказ в обработке');
+ assert.ok(o.history.length>=12);
+});
+test('order authorization and revision checks',()=>{
+ const {transitionOrder,assertOwner}=require('./index.js');const client={id:'43',is_admin:false},stranger={id:'99',is_admin:false},admin={id:'42',is_admin:true};
+ const o=orderData(req,cat,client);assert.throws(()=>assertOwner(o,stranger),e=>e.status===404);
+ assert.throws(()=>transitionOrder(o,{revision:o.revision,action:'discount',kind:'percent',value:10},client),e=>e.status===403);
+ assert.throws(()=>transitionOrder(o,{revision:'stale',action:'price',price:100},admin),e=>e.status===409);
+ assert.throws(()=>transitionOrder(o,{revision:o.revision,action:'status',status:'Заказ отправлен',service:'СДЭК',track:''},admin),e=>e.status===400);
+ assert.throws(()=>transitionOrder(o,{revision:o.revision,action:'discount',kind:'percent',value:101},admin),e=>e.status===400);
+});
+test('status change notifies customer and administrators without duplicates',async()=>{
+ const {notifyOrderEvent}=require('./index.js');const o=orderData(req,cat,{id:'43'});o.status='Заказ готов';
+ const sent=[];const result=await notifyOrderEvent(o,{id:'42',is_admin:true},'status','Заказ в работе',async(method,body)=>sent.push(body),new Set(['42','77','43']));
+ assert.deepEqual(sent.map(x=>x.chat_id).sort(),['42','43','77']);assert.equal(result.delivered,3);
+});
