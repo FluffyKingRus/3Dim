@@ -50,3 +50,12 @@ test('failed notification does not invalidate saved order or stop another admini
  const result=await notifyNewOrder(order,async(method,body)=>{if(body.chat_id==='42')throw Error('blocked')},new Set(['42','77']));
  assert.deepEqual(result,{delivered:1,failed:1});
 });
+
+test('stories validate category, visibility, lengths, and unique identifiers',async()=>{
+ const stories=await normalize('stories',seed.stories,{});
+ assert.equal(stories.length,6);assert.ok(stories.every(s=>s.visible));
+ assert.equal((await normalize('stories',[{...stories[0],visible:false}],{}))[0].visible,false);
+ await assert.rejects(()=>normalize('stories',[{...stories[0],category:99}],{}),e=>e.status===400);
+ await assert.rejects(()=>normalize('stories',[stories[0],stories[0]],{}),e=>e.status===400);
+ await assert.rejects(()=>normalize('stories',[{...stories[0],title:'x'.repeat(61)}],{}),e=>e.status===400);
+});

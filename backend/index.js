@@ -5,7 +5,7 @@ const seed=require('./seed.json');
 const BASE='https://d5d41j9qs7563hjr83ge.wnq2w1o5.apigw.yandexcloud.net';
 const ORIGIN='https://fluffykingrus.github.io';
 const APP='https://fluffykingrus.github.io/3Dim/?live=1';
-const PUBLIC=['services','products','works','header'];
+const PUBLIC=['services','products','works','header','stories'];
 const STATUS=['Новая','На рассмотрении','Согласовано','Завершено','Отклонено'];
 const ICONS=['figure','gear','model','idea','toy','dish','tree','mechanism'];
 const fail=(status,message)=>{const e=new Error(message);e.status=status;throw e};
@@ -68,6 +68,16 @@ async function image(value,ctx,required=false){
 async function normalize(section,v,ctx){
  if(section==='header')return {brand:str(v?.brand,28),slogan:str(v?.slogan,65)};
  if(!Array.isArray(v)||v.length>500)fail(400,'Некорректный список');
+ if(section==='stories'){
+  if(v.length>30)fail(400,'Не более 30 сторис');
+  const result=[];
+  for(const s of v){
+   if(!s||!Number.isInteger(s.category)||!seed.services[s.category]||typeof s.visible!=='boolean')fail(400,'Некорректная сторис');
+   result.push({id:s.id?str(s.id,80):uuid(),title:str(s.title,60),desc:str(s.desc,1000),category:s.category,icon:icon(s.icon||seed.services[s.category].icon),tone:tone(s.tone),photo:await image(s.photo,ctx),visible:s.visible});
+  }
+  if(new Set(result.map(s=>s.id)).size!==result.length)fail(400,'Повторяющийся идентификатор');
+  return result;
+ }
  if(section==='services'){if(v.length!==seed.services.length)fail(400,'Нельзя менять количество категорий');return v.map((s,i)=>{if(!Array.isArray(s.opts)||s.opts.length>40)fail(400,'Некорректные опции');return {id:'service-'+i,title:str(s.title,100),desc:str(s.desc,500),price:price(s.price),icon:seed.services[i].icon,tone:tone(s.tone),opts:s.opts.map(o=>{if(!Array.isArray(o)||o.length!==2)fail(400,'Некорректная опция');return [str(o[0],100),price(o[1])]})}})}
  if(section==='finance')return v.map(e=>{if(!['income','expense'].includes(e.kind)||!Number.isSafeInteger(e.cents)||e.cents<1||e.cents>100000000000||!/^\d{4}-\d{2}-\d{2}$/.test(e.date))fail(400,'Некорректная финансовая запись');return {id:str(e.id,80),kind:e.kind,cents:e.cents,date:e.date,comment:str(e.comment,1000)}});
  if(!['products','works'].includes(section))fail(400,'Неизвестный раздел');
@@ -102,8 +112,21 @@ async function initialize(sql,ctx){
   await sql.begin(async tx=>{if(!await readState(tx,section))await tx`INSERT INTO mid3dim_state (section,revision,data) VALUES (${section},${uuid()},${JSON.stringify(value)})`});
  }
 }
+async function migrateSlogan(sql){
+ const marker='header_slogan_v092';
+ if(await readState(sql,marker))return;
+ await sql.begin(async tx=>{
+  if(await readState(tx,marker))return;
+  const current=await readState(tx,'header');
+  if(current?.value?.slogan==='Сделай то, чего не купить'){
+   const next={...current.value,slogan:'Сделаем то, чего не купить'};
+   await tx`UPDATE mid3dim_state SET revision=${uuid()},data=${JSON.stringify(next)} WHERE section=${'header'}`;
+  }
+  await tx`INSERT INTO mid3dim_state (section,revision,data) VALUES (${marker},${uuid()},${'true'})`;
+ });
+}
 let initPromise;
-async function ensureInitialized(sql,ctx){if(!initPromise)initPromise=initialize(sql,ctx).then(()=>initializeSampleReviews(sql)).catch(e=>{initPromise=null;throw e});return initPromise}
+async function ensureInitialized(sql,ctx){if(!initPromise)initPromise=initialize(sql,ctx).then(()=>initializeSampleReviews(sql)).then(()=>migrateSlogan(sql)).catch(e=>{initPromise=null;throw e});return initPromise}
 async function saveState(sql,section,b,ctx){
  const value=await normalize(section,b.value,ctx),rev=uuid();
  return sql.begin(async tx=>{const current=await readState(tx,section);if(!current||current.revision!==b.revision)fail(409,'Данные изменились. Обновите приложение');await tx`UPDATE mid3dim_state SET revision=${rev},data=${JSON.stringify(value)} WHERE section=${section}`;return {revision:rev,value}});
@@ -155,8 +178,8 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'0.9.1',ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
- if(path==='/api/catalog'&&method==='GET')return respond(200,{...await catalog(sql),reviews:await listReviews(sql)});
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'0.9.2',ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET')return respond(200,u);
  if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
@@ -167,7 +190,7 @@ async function handler(event,ctx){
  await sql`INSERT INTO mid3dim_reviews (id,created,data) VALUES (${review.id},${review.created},${JSON.stringify(review)})`;return respond(201,{review});
  }
  assertAdmin(u);
- if(path==='/api/admin'&&method==='GET'){const fin=await readState(sql,'finance');return respond(200,{orders:await listOrders(sql),finance:fin.value,financeRevision:fin.revision})}
+ if(path==='/api/admin'&&method==='GET'){const fin=await readState(sql,'finance');return respond(200,{orders:await listOrders(sql),finance:fin.value,financeRevision:fin.revision,stories:(await readState(sql,'stories')).value,storiesRevision:(await readState(sql,'stories')).revision})}
  if(path.startsWith('/api/admin/state/')&&method==='PUT'){const section=path.split('/').pop();if(![...PUBLIC,'finance'].includes(section))fail(404,'Раздел не найден');return respond(200,await saveState(sql,section,parseBody(event),ctx))}
  if(path.startsWith('/api/admin/orders/')&&method==='PUT'){const id=path.split('/').pop(),b=parseBody(event);if(!STATUS.includes(b.status))fail(400,'Некорректный статус');const order=await sql.begin(async tx=>{const [rows]=await tx`SELECT data FROM mid3dim_orders WHERE id=${id}`;if(!rows.length)fail(404,'Заявка не найдена');const o=JSON.parse(rows[0].data);o.status=b.status;await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(o)} WHERE id=${id}`;return o});return respond(200,{order})}
  if(path.startsWith('/api/admin/reviews/')&&method==='DELETE'){const id=path.split('/').pop();await sql`DELETE FROM mid3dim_reviews WHERE id=${id}`;return respond(200,{ok:true})}
