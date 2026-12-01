@@ -33,3 +33,20 @@ test('catalog and finance validation',async()=>{
  assert.equal(s[0].id,'service-0');
  await assert.rejects(()=>normalize('finance',[{id:'x',kind:'income',cents:-1,date:'2026-12-02',comment:'x'}],{}),e=>e.status===400);
 });
+
+test('new order message is sent independently to each configured administrator',async()=>{
+ const {notifyNewOrder}=require('./index.js');
+ const order=orderData(req,cat,{id:'43'});
+ const sent=[];
+ const result=await notifyNewOrder(order,async(method,body)=>{sent.push({method,body});},new Set(['42','77']));
+ assert.deepEqual(result,{delivered:2,failed:0});
+ assert.deepEqual(sent.map(s=>s.body.chat_id),['42','77']);
+ assert.ok(sent.every(s=>s.method==='sendMessage'&&s.body.text.includes('Новая заявка 3Dim')&&/3\s000/.test(s.body.text)&&s.body.text.includes(order.phone)));
+ assert.ok(sent[0].body.reply_markup.inline_keyboard[0][0].web_app.url.includes('view=orders'));
+});
+test('failed notification does not invalidate saved order or stop another administrator receiving it',async()=>{
+ const {notifyNewOrder}=require('./index.js');
+ const order=orderData(req,cat,{id:'43'});
+ const result=await notifyNewOrder(order,async(method,body)=>{if(body.chat_id==='42')throw Error('blocked')},new Set(['42','77']));
+ assert.deepEqual(result,{delivered:1,failed:1});
+});
