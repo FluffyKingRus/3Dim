@@ -94,7 +94,7 @@ def main():
         lock=Path("backend/package-lock.json")
         if lock.exists(): z.write(lock,"package-lock.json")
     body={"functionId":FUNCTION,"runtime":"nodejs22","entrypoint":"index.handler",
-          "description":"3Dim backend 0.9.4 / "+os.environ.get("GITHUB_SHA","")[:12],
+          "description":"3Dim backend 1.0.0 / "+os.environ.get("GITHUB_SHA","")[:12],
           "resources":{"memory":"536870912"},"executionTimeout":"30s","serviceAccountId":RUNTIME_SA,
           "content":base64.b64encode(payload.getvalue()).decode(),"environment":env,"secrets":secrets}
     for k in ("connectivity","namedServiceAccounts","logOptions","metadataOptions","mounts","storageMounts"):
@@ -105,7 +105,7 @@ def main():
     print("4. Update dedicated API Gateway specification",flush=True)
     paths={}
     routes={"/api/health":["get"],"/api/catalog":["get"],"/api/session":["get"],"/api/contact":["get"],
-            "/api/orders":["post"],"/api/reviews":["post"],"/api/admin":["get"],
+            "/api/orders":["get","post"],"/api/orders/{id}":["get","put"],"/api/orders/{id}/photos/{key}":["get"],"/api/reviews":["post"],"/api/admin":["get"],
             "/api/admin/state/{section}":["put"],"/api/admin/orders/{id}":["put"],
             "/api/admin/reviews/{id}":["delete"],"/api/media/{key}":["get"],"/api/webhook":["post"]}
     for path,methods in routes.items():
@@ -117,7 +117,7 @@ def main():
                 "responses":{"200":{"description":"Response"}},
                 "x-yc-apigateway-integration":{"type":"cloud_functions","function_id":FUNCTION,
                     "service_account_id":RUNTIME_SA,"payload_format_version":"1.0","tag":"$latest"}}
-    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"0.9.4"},"paths":paths}
+    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.0"},"paths":paths}
     op=request("Update gateway",GATEWAY_API+"/apigateways/"+GATEWAY,method="PATCH",token=iam,data={"updateMask":"openapiSpec","openapiSpec":json.dumps(spec)})
     wait_operation(op,iam,"Gateway deployment")
     print("5. Smoke tests: database, catalog, storage, anonymous access denied",flush=True)
@@ -125,7 +125,7 @@ def main():
     for i in range(8):
         try:
             health=request("Health",BASE+"/api/health")
-            if health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
+            if health.get("version")=="1.0.0" and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
         except RuntimeError:
             pass
         time.sleep(5)
@@ -138,6 +138,9 @@ def main():
         if len(payload)<20: raise RuntimeError("Media check failed")
     request("Unauthenticated admin denied",BASE+"/api/admin",expected=(401,))
     request("Unauthenticated order denied",BASE+"/api/orders",method="POST",data={},expected=(401,))
+    request("Unauthenticated order list denied",BASE+"/api/orders",expected=(401,))
+    request("Unauthenticated private photo denied",BASE+"/api/orders/test-order/photos/"+("a"*64)+".jpg",expected=(401,))
+    if catalog.get("orderSchema")!=2: raise RuntimeError("Order schema verification failed")
     print("Verified: YDB, initial catalog, image reads, protected endpoints",flush=True)
     if not tg or "TG_TOKEN" in secret_names:
         print("Telegram webhook setup skipped: token managed by Lockbox",flush=True)
