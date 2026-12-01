@@ -129,3 +129,26 @@ test('statistics read more than 500 orders and deduplicate visitors',async()=>{
  await recordVisitor(sql,{id:'42',is_admin:true});await recordVisitor(sql,{id:'42',is_admin:true});
  assert.deepEqual(await adminStats(sql,{id:'42',is_admin:true}),{visitors:2,submitted:601,completed:601,active:0,returning:1,conversion:50});
 });
+
+test('Russian phone normalization avoids duplicate prefix',()=>{
+ const {normalizePhone}=require('./index.js');
+ for(const n of ['9082015560','79082015560','89082015560','+7 (908) 201-55-60'])assert.equal(normalizePhone(n),'+79082015560');
+ assert.equal(normalizePhone('+37369123456'),'+37369123456');
+ assert.throws(()=>normalizePhone('+7908'),e=>e.status===400);
+});
+test('customer edit and cancellation preserve history and reject after production begins',()=>{
+ const {transitionOrder}=require('./index.js');
+ const u={id:'43',is_admin:false};
+ const original=orderData(req,cat,u);
+ const edit={revision:original.revision,action:'editOrder',productName:'Новая деталь',comment:'Размер 10 см',phone:'9082015560',delivery:{method:'pickup'},retainedPhotos:[],savedPhotos:[]};
+ const changed=transitionOrder(original,edit,u).order;
+ assert.equal(changed.productName,'Новая деталь');assert.equal(changed.phone,'+79082015560');assert.equal(changed.status,'Заказ в обработке');
+ const cancelled=transitionOrder(changed,{revision:changed.revision,action:'cancelOrder'},u).order;assert.equal(cancelled.status,'Заказ отменён');assert.ok(cancelled.history.length>=3);
+ assert.throws(()=>transitionOrder({...original,productionStart:'2026-12-01T00:00:00Z'},edit,u),e=>e.status===409);
+ assert.throws(()=>transitionOrder(original,edit,{id:'44',is_admin:true}),e=>e.status===404);
+});
+test('fallback notification strips web app button on explicit rejection',async()=>{
+ const {sendOrderNotice}=require('./index.js');const attempts=[];
+ await sendOrderNotice(async(method,body)=>{attempts.push(body);if(body.reply_markup)throw Error('Telegram HTTP 400');return true},{chat_id:'42',text:'test',reply_markup:{}});
+ assert.equal(attempts.length,2);assert.equal(attempts[1].reply_markup,undefined);
+});
