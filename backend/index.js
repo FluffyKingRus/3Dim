@@ -43,7 +43,7 @@ async function database(){
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_reviews (id Utf8 NOT NULL, created Utf8, data Utf8, PRIMARY KEY(id))`;
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_contacts (id Utf8 NOT NULL, phone Utf8, PRIMARY KEY(id))`;
   await sql`CREATE TABLE IF NOT EXISTS mid3dim_visitors (id Utf8 NOT NULL, PRIMARY KEY(id))`;
-  await sql`CREATE TABLE IF NOT EXISTS mid3dim_order_notifications (id Utf8 NOT NULL, orderId Utf8, recipient Utf8, state Utf8, lease Utf8, attempts Uint32, PRIMARY KEY(id))`;
+  await sql`CREATE TABLE IF NOT EXISTS mid3dim_order_notifications (id Utf8 NOT NULL, orderId Utf8, recipient Utf8, state Utf8, lease Utf8, attempts Utf8, PRIMARY KEY(id))`;
   return sql;
  })().catch(e=>{dbPromise=null;throw e});
  return dbPromise;
@@ -395,7 +395,7 @@ async function notifyNewOrder(o,send=telegram,ids=adminIds()){
 async function enqueueNewOrder(tx,o){
  for(const recipient of adminIds()){
   const id=o.id+':'+recipient;
-  await tx`INSERT INTO mid3dim_order_notifications (id,orderId,recipient,state,lease,attempts) VALUES (${id},${o.id},${recipient},${'pending'},${''},${0})`;
+  await tx`INSERT INTO mid3dim_order_notifications (id,orderId,recipient,state,lease,attempts) VALUES (${id},${o.id},${recipient},${'pending'},${''},${'0'})`;
  }
 }
 async function deliverNewNotice(sql,row,send=telegram){
@@ -404,7 +404,7 @@ async function deliverNewNotice(sql,row,send=telegram){
   const [rows]=await tx`SELECT id,orderId,recipient,state,lease,attempts FROM mid3dim_order_notifications WHERE id=${row.id}`;
   const r=rows[0];if(!r||r.state==='sent'||r.state==='sending'&&r.lease>now)return null;
   if(!adminIds().has(r.recipient))return null;
-  await tx`UPDATE mid3dim_order_notifications SET state=${'sending'},lease=${lease},attempts=${Number(r.attempts||0)+1} WHERE id=${r.id}`;
+  await tx`UPDATE mid3dim_order_notifications SET state=${'sending'},lease=${lease},attempts=${String(Number(r.attempts||0)+1)} WHERE id=${r.id}`;
   return r;
  });
  if(!claim)return false;
@@ -424,9 +424,14 @@ async function flushNewOrder(sql,orderId){
  await Promise.allSettled(rows.map(row=>deliverNewNotice(sql,row)));
 }
 async function retryNewNotices(sql,u){
- assertAdmin(u);const [rows]=await sql`SELECT id,orderId,recipient,state,lease,attempts FROM mid3dim_order_notifications WHERE state != ${'sent'} LIMIT 20`;
+ assertAdmin(u);const [rows]=await sql`SELECT id,orderId,recipient,state,lease,attempts FROM mid3dim_order_notifications WHERE state != ${'sent'} LIMIT 6`;
  const results=await Promise.allSettled(rows.map(r=>deliverNewNotice(sql,r)));
  return {attempted:rows.length,delivered:results.filter(r=>r.status==='fulfilled'&&r.value).length};
+}
+async function testAdminNotification(u){
+ assertAdmin(u);
+ try{await telegram('sendMessage',{chat_id:u.id,text:'3Dim · Проверка уведомлений. Если вы получили это сообщение, бот может отправлять вам уведомления.'});return {ok:true}}
+ catch(e){return {ok:false,error:/403/.test(String(e?.message))?'Бот не может писать в ваш чат. Откройте @mid3dim_bot, снимите блокировку и нажмите /start.':'Telegram отклонил запрос или недоступен. Проверьте чат бота и журналы функции.'}}
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
@@ -474,7 +479,7 @@ async function handler(event,ctx){
  }
  assertAdmin(u);
  if(path==='/api/admin/notifications'&&method==='GET')return respond(200,await notificationStats(sql,u));
- if(path==='/api/admin/notifications'&&method==='POST')return respond(200,await retryNewNotices(sql,u));
+ if(path==='/api/admin/notifications'&&method==='POST'){const input=parseBody(event);return respond(200,input.test===true?await testAdminNotification(u):await retryNewNotices(sql,u))}
  if(path==='/api/admin/stats'&&method==='GET')return respond(200,await adminStats(sql,u));
  if(path==='/api/admin'&&method==='GET'){const fin=await readState(sql,'finance');return respond(200,{orders:await listOrders(sql),finance:fin.value,financeRevision:fin.revision,stories:(await readState(sql,'stories')).value,storiesRevision:(await readState(sql,'stories')).revision,storySchema:2})}
  if(path.startsWith('/api/admin/state/')&&method==='PUT'){const section=path.split('/').pop();if(![...PUBLIC,'finance'].includes(section))fail(404,'Раздел не найден');return respond(200,await saveState(sql,section,parseBody(event),ctx))}
