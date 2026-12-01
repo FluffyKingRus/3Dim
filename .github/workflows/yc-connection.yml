@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Exchange GitHub OIDC and verify function access
+      - name: Diagnose OIDC federation and function access
         env:
           YC_SA_ID: ajebac1pvbl4r10dtb72
           YC_FUNCTION_ID: d4ehuusjttpkdjdnch09
@@ -22,17 +22,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          umask 077
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          echo "Stage 1: Request GitHub OIDC token"
           aud=$(jq -nr --arg v "$OIDC_AUDIENCE" '$v|@uri')
-          oidc=$(curl --fail --silent --show-error -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$aud" | jq -er '.value')
+          http=$(curl --silent --show-error -o "$tmp/oidc.json" -w '%{http_code}' -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=$aud")
+          echo "GitHub OIDC HTTP: $http"
+          test "$http" = 200
+          oidc=$(jq -er '.value' "$tmp/oidc.json")
           echo "::add-mask::$oidc"
-          iam=$(curl --fail --silent --show-error -X POST 'https://auth.yandex.cloud/oauth/token' \
+          export oidc
+          python3 -c 'import os,json,base64; p=os.environ["oidc"].split(".")[1]; d=json.loads(base64.urlsafe_b64decode(p+"="*(-len(p)%4))); print(json.dumps({k:d.get(k) for k in ("iss","aud","sub")},ensure_ascii=False))'
+          echo "Stage 2: Exchange OIDC for Yandex IAM token"
+          http=$(curl --silent --show-error -o "$tmp/iam.json" -w '%{http_code}' -X POST 'https://auth.yandex.cloud/oauth/token' \
             --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
             --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
             --data-urlencode "audience=$YC_SA_ID" \
             --data-urlencode "subject_token=$oidc" \
-            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token' | jq -er '.access_token')
+            --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token')
+          echo "Yandex token exchange HTTP: $http"
+          if [ "$http" != 200 ]; then
+            jq -r 'if (.error|type) == "string" and (.error|test("^[a-zA-Z0-9_-]{1,80}$")) then "OAuth error: "+.error else "OAuth exchange rejected" end' "$tmp/iam.json" || true
+            exit 1
+          fi
+          iam=$(jq -er '.access_token | select(type=="string" and length>0)' "$tmp/iam.json")
           echo "::add-mask::$iam"
-          curl --fail --silent --show-error -o /dev/null \
-            -H "Authorization: Bearer $iam" \
-            "https://serverless-functions.api.cloud.yandex.net/functions/v1/functions/$YC_FUNCTION_ID"
+          echo "Stage 3: Read function metadata (no changes)"
+          http=$(curl --silent --show-error -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $iam" "https://serverless-functions.api.cloud.yandex.net/functions/v1/functions/$YC_FUNCTION_ID")
+          echo "Function metadata HTTP: $http"
+          test "$http" = 200
           echo "OIDC exchange and function metadata access verified. No cloud resources changed."
