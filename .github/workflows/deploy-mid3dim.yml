@@ -36,6 +36,7 @@ jobs:
           node --check backend/client-v101.js
           node --check backend/client-v102.js
           node --check backend/client-v103.js
+          node --check backend/client-v104.js
           node --test backend/index.test.js
           python3 -m py_compile backend/deploy.py
       - name: Resolve pinned dependencies

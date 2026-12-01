@@ -163,3 +163,15 @@ test('notification diagnostics distinguish runtime network from rejected recipie
  assert.equal(blocked.stage,'sendMessage');assert.equal(blocked.code,'403');assert.equal(blocked.ok,false);
  await assert.rejects(()=>testAdminNotification({id:'43',is_admin:false},async()=>{throw Error('must not be called')}),e=>e.status===403);
 });
+
+test('Telegram native HTTPS transport forces IPv4, TLS verification and GET getMe',async()=>{
+ const {telegramRequest}=require('./index.js');const {EventEmitter}=require('node:events');
+ const calls=[];const request=(options,callback)=>{calls.push(options);const req=new EventEmitter();req.end=()=>{const res=new EventEmitter();res.statusCode=200;res.setEncoding=()=>{};callback(res);res.emit('data',JSON.stringify({ok:true,result:{username:'mid3dim_bot'}}));res.emit('end')};return req};
+ const result=await telegramRequest('getMe',{},fakeToken,request);assert.equal(result.username,'mid3dim_bot');assert.equal(calls[0].family,4);assert.equal(calls[0].method,'GET');assert.equal(calls[0].rejectUnauthorized,true);assert.equal(calls[0].hostname,'api.telegram.org');
+ await telegramRequest('sendMessage',{text:'test'},fakeToken,request);assert.equal(calls[1].method,'POST');
+});
+test('Telegram transport reports TCP connection timeout without exposing token',async()=>{
+ const {telegramRequest}=require('./index.js');const {EventEmitter}=require('node:events');
+ const request=()=>{const req=new EventEmitter();req.end=()=>{const socket=new EventEmitter();req.emit('socket',socket);socket.emit('lookup',null);req.emit('error',Object.assign(Error('private URL'),{code:'ETIMEDOUT'}))};return req};
+ await assert.rejects(()=>telegramRequest('getMe',{},fakeToken,request),e=>e.telegramCode==='TIMEOUT'&&e.networkPhase==='TCP'&&!e.message.includes(fakeToken));
+});

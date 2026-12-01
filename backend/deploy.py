@@ -94,7 +94,7 @@ def main():
         lock=Path("backend/package-lock.json")
         if lock.exists(): z.write(lock,"package-lock.json")
     body={"functionId":FUNCTION,"runtime":"nodejs22","entrypoint":"index.handler",
-          "description":"3Dim backend 1.0.3 / "+os.environ.get("GITHUB_SHA","")[:12],
+          "description":"3Dim backend 1.0.4 / "+os.environ.get("GITHUB_SHA","")[:12],
           "resources":{"memory":"536870912"},"executionTimeout":"30s","serviceAccountId":RUNTIME_SA,
           "content":base64.b64encode(payload.getvalue()).decode(),"environment":env,"secrets":secrets}
     for k in ("connectivity","namedServiceAccounts","logOptions","metadataOptions","mounts","storageMounts"):
@@ -117,7 +117,7 @@ def main():
                 "responses":{"200":{"description":"Response"}},
                 "x-yc-apigateway-integration":{"type":"cloud_functions","function_id":FUNCTION,
                     "service_account_id":RUNTIME_SA,"payload_format_version":"1.0","tag":"$latest"}}
-    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.3"},"paths":paths}
+    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.4"},"paths":paths}
     op=request("Update gateway",GATEWAY_API+"/apigateways/"+GATEWAY,method="PATCH",token=iam,data={"updateMask":"openapiSpec","openapiSpec":json.dumps(spec)})
     wait_operation(op,iam,"Gateway deployment")
     print("5. Smoke tests: database, catalog, storage, anonymous access denied",flush=True)
@@ -125,7 +125,7 @@ def main():
     for i in range(8):
         try:
             health=request("Health",BASE+"/api/health")
-            if health.get("version")=="1.0.3" and health.get("statsSchema")==1 and health.get("build")==18 and health.get("notificationSchema")==2 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
+            if health.get("version")=="1.0.4" and health.get("statsSchema")==1 and health.get("build")==19 and health.get("notificationSchema")==3 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
         except RuntimeError:
             pass
         time.sleep(5)
@@ -175,7 +175,9 @@ def main():
                 code=test.get("code","OK" if test.get("ok") else "UNKNOWN")
                 if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}",str(stage)): stage="unknown"
                 if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}",str(code)): code="UNKNOWN"
-                print("Administrator #"+str(n)+": "+str(stage)+" / "+str(code),flush=True)
+                phase=test.get("networkPhase","")
+                if phase not in ("DNS","TCP","TLS","RESPONSE","HTTP"): phase=""
+                print("Administrator #"+str(n)+": "+str(stage)+" / "+str(code)+(" / "+phase if phase else ""),flush=True)
                 if not test.get("ok"): print("::warning::Telegram runtime notification check failed: "+str(stage)+" / "+str(code),flush=True)
             except RuntimeError as exc:
                 print("::warning::Runtime notification endpoint: "+str(exc),flush=True)
