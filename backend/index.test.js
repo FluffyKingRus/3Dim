@@ -218,3 +218,12 @@ test('test cleanup selects only oldest cancelled order with matching admin owner
  assert.equal(selectTestOrder([row('first-test',first.created,'Заказ выдан'),real],admin),null);
  assert.equal(selectTestOrder([first,row('second-real',real.created,'Заказ отменён')],admin),null);
 });
+
+test('gateway web hosting serves only explicitly allowlisted assets',()=>{
+ const {serveWeb}=require('./index.js');
+ const read=(file,encoding)=>{assert.equal(encoding,'utf8');return file};
+ const html=serveWeb('/',read),js=serveWeb('/backend/client-v107.js',read);
+ assert.equal(html.statusCode,200);assert.equal(html.headers['Content-Type'],'text/html; charset=utf-8');assert.ok(html.body.endsWith('/web/index.html'));
+ assert.equal(js.headers['Content-Type'],'application/javascript; charset=utf-8');assert.ok(js.body.endsWith('/web/client-v107.js'));
+ for(const path of ['/backend/index.js','/backend/seed.json','/../index.js','/api/orders','/__proto__','/constructor'])assert.equal(serveWeb(path,()=>{throw Error('must not read')}),null);
+});

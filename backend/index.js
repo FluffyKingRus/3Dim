@@ -4,7 +4,7 @@ const crypto=require('node:crypto');
 const seed=require('./seed.json');
 const BASE='https://d5d41j9qs7563hjr83ge.wnq2w1o5.apigw.yandexcloud.net';
 const ORIGIN='https://fluffykingrus.github.io';
-const APP='https://fluffykingrus.github.io/3Dim/?live=1';
+const APP=BASE+'/?live=1';
 const PUBLIC=['services','products','works','header','stories'];
 const STATUS=['Заказ в обработке','Изменилась цена','Уточняем детали','Заказ в работе','Заказ готов','Заказ отправлен','Заказ выдан','Заказ отменён'];
 const ICONS=['figure','gear','model','idea','toy','dish','tree','mechanism'];
@@ -506,7 +506,7 @@ async function testAdminNotification(u,send=telegram){
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
- const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.6'};
+ const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.7'};
 }
 
 
@@ -576,11 +576,25 @@ async function reconcileOrderNotices(sql){
 }
 function respond(status,value,headers={}){return {statusCode:status,headers:{'Access-Control-Allow-Origin':ORIGIN,'Access-Control-Allow-Methods':'GET,POST,PUT,DELETE,OPTIONS','Access-Control-Allow-Headers':'Content-Type,X-Telegram-Init-Data','Cache-Control':'no-store','Content-Type':'application/json; charset=utf-8',...headers},body:JSON.stringify(value)}}
 async function webhook(event,ctx){const expected=process.env.WEBHOOK_SECRET||crypto.createHmac('sha256',process.env.TG_TOKEN||'').update('mid3dim-webhook').digest('hex');const headers=Object.fromEntries(Object.entries(event.headers||{}).map(([k,v])=>[k.toLowerCase(),v]));if(!process.env.TG_TOKEN||headers['x-telegram-bot-api-secret-token']!==expected)fail(403,'Доступ запрещён');const b=parseBody(event),m=b.message;if(m?.chat?.type==='private'&&m.contact&&m.from?.id===m.contact.user_id&&typeof m.contact.phone_number==='string'){const sql=await database(),id=String(m.from.id),phone=m.contact.phone_number;await sql`UPSERT INTO mid3dim_contacts (id,phone) VALUES (${id},${phone})`;return respond(200,{ok:true})}if(m?.chat?.type==='private'&&/^\/start(?:\s|$)/.test(m.text||''))await telegram('sendMessage',{chat_id:m.chat.id,text:'3Dim — мастерская 3D-печати. Откройте каталог, чтобы оформить заказ.',reply_markup:{inline_keyboard:[[{text:'Открыть 3Dim',web_app:{url:APP}}]]}});return respond(200,{ok:true})}
+
+const WEB_FILES=Object.freeze({
+ '/':{file:'index.html',type:'text/html; charset=utf-8'},
+ '/index.html':{file:'index.html',type:'text/html; charset=utf-8'},
+ '/backend/client-v107.js':{file:'client-v107.js',type:'application/javascript; charset=utf-8'}
+});
+function serveWeb(path,readFile=require('node:fs').readFileSync){
+ if(!Object.prototype.hasOwnProperty.call(WEB_FILES,path))return null;
+ const asset=WEB_FILES[path];
+ const body=readFile(require('node:path').join(__dirname,'web',asset.file),'utf8');
+ return {statusCode:200,headers:{'Content-Type':asset.type,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Referrer-Policy':'no-referrer'},body,isBase64Encoded:false};
+}
+
 async function handler(event,ctx){
  try{
  const method=event.httpMethod||event.requestContext?.http?.method||'GET',path=(event.path||event.rawPath||'/').split('?')[0];
  const headers=Object.fromEntries(Object.entries(event.headers||{}).map(([k,v])=>[k.toLowerCase(),v]));
  if(method==='OPTIONS')return respond(204,null);
+ if(method==='GET'){const web=serveWeb(path);if(web)return web}
  if(path==='/api/webhook'&&method==='POST')return await webhook(event,ctx);
  if(path.startsWith('/api/media/')&&method==='GET'){
  const key=path.slice('/api/media/'.length);if(!/^[a-f0-9]{64}\.(jpg|png|webp)$/.test(key))fail(404,'Фото не найдено');
@@ -588,7 +602,7 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.6',build:21,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.7',build:22,webHosting:1,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,checkoutSchema:1,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
@@ -618,5 +632,5 @@ async function handler(event,ctx){
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен',...(e.stage?{stage:e.stage}:{})})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder,serveWeb};
 })();

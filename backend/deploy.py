@@ -8,7 +8,7 @@ GATEWAY = "d5d41j9qs7563hjr83ge"
 BASE = "https://d5d41j9qs7563hjr83ge.wnq2w1o5.apigw.yandexcloud.net"
 FUNCTION_API = "https://serverless-functions.api.cloud.yandex.net/functions/v1"
 GATEWAY_API = "https://serverless-apigateway.api.cloud.yandex.net/apigateways/v1"
-APP = "https://fluffykingrus.github.io/3Dim/?live=1"
+APP = BASE + "/?live=1"
 
 def request(label, url, method="GET", token=None, data=None, form=None, expected=(200,), raw=False, extra_headers=None):
     headers = dict(extra_headers or {})
@@ -91,10 +91,12 @@ def main():
     with zipfile.ZipFile(payload,"w",zipfile.ZIP_DEFLATED) as z:
         for f in ("index.js","package.json","seed.json"):
             z.write(Path("backend")/f,f)
+        z.write(Path("index.html"),"web/index.html")
+        z.write(Path("backend/client-v107.js"),"web/client-v107.js")
         lock=Path("backend/package-lock.json")
         if lock.exists(): z.write(lock,"package-lock.json")
     body={"functionId":FUNCTION,"runtime":"nodejs22","entrypoint":"index.handler",
-          "description":"3Dim backend 1.0.6 / "+os.environ.get("GITHUB_SHA","")[:12],
+          "description":"3Dim backend 1.0.7 / "+os.environ.get("GITHUB_SHA","")[:12],
           "resources":{"memory":"536870912"},"executionTimeout":"30s","serviceAccountId":RUNTIME_SA,
           "content":base64.b64encode(payload.getvalue()).decode(),"environment":env,"secrets":secrets}
     for k in ("connectivity","namedServiceAccounts","logOptions","metadataOptions","mounts","storageMounts"):
@@ -104,7 +106,7 @@ def main():
     print("Function version created:",version.get("id","confirmed"),flush=True)
     print("4. Update dedicated API Gateway specification",flush=True)
     paths={}
-    routes={"/api/health":["get"],"/api/catalog":["get"],"/api/session":["get"],"/api/contact":["get"],
+    routes={"/":["get"],"/index.html":["get"],"/backend/client-v107.js":["get"],"/api/health":["get"],"/api/catalog":["get"],"/api/session":["get"],"/api/contact":["get"],
             "/api/orders":["get","post"],"/api/orders/{id}":["get","put"],"/api/orders/{id}/notify":["post"],"/api/orders/{id}/photos/{key}":["get"],"/api/reviews":["post"],"/api/admin":["get"],"/api/admin/stats":["get"],"/api/admin/notifications":["get","post"],
             "/api/admin/state/{section}":["put"],"/api/admin/orders/{id}":["put"],
             "/api/admin/reviews/{id}":["delete"],"/api/media/{key}":["get"],"/api/webhook":["post"]}
@@ -113,11 +115,11 @@ def main():
         paths[path]={}
         if params: paths[path]["parameters"]=params
         for method in methods+([] if path=="/api/webhook" else ["options"]):
-            paths[path][method]={"operationId":method+"_"+re.sub(r"[^a-zA-Z0-9]+","_",path).strip("_"),
+            paths[path][method]={"operationId":method+"_"+(re.sub(r"[^a-zA-Z0-9]+","_",path).strip("_") or "home"),
                 "responses":{"200":{"description":"Response"}},
                 "x-yc-apigateway-integration":{"type":"cloud_functions","function_id":FUNCTION,
                     "service_account_id":RUNTIME_SA,"payload_format_version":"1.0","tag":"$latest"}}
-    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.6"},"paths":paths}
+    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.7"},"paths":paths}
     op=request("Update gateway",GATEWAY_API+"/apigateways/"+GATEWAY,method="PATCH",token=iam,data={"updateMask":"openapiSpec","openapiSpec":json.dumps(spec)})
     wait_operation(op,iam,"Gateway deployment")
     print("5. Smoke tests: database, catalog, storage, anonymous access denied",flush=True)
@@ -125,7 +127,7 @@ def main():
     for i in range(8):
         try:
             health=request("Health",BASE+"/api/health")
-            if health.get("version")=="1.0.6" and health.get("statsSchema")==2 and health.get("build")==21 and health.get("checkoutSchema")==1 and health.get("notificationSchema")==3 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
+            if health.get("version")=="1.0.7" and health.get("statsSchema")==2 and health.get("build")==22 and health.get("webHosting")==1 and health.get("checkoutSchema")==1 and health.get("notificationSchema")==3 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
         except RuntimeError:
             pass
         time.sleep(5)
@@ -133,6 +135,12 @@ def main():
     cleanup=health.get("testCleanup","pending")
     print("Test order cleanup: "+(cleanup if cleanup in ("removed","skipped","pending") else "unknown"),flush=True)
     if cleanup!="removed": print("::warning::Test order cleanup not applied; inspect exact order identity before removing",flush=True)
+    # The published mini-app must be served from the gateway itself, not a redirect.
+    html=request("Hosted mini app",BASE+"/?live=1",raw=True)
+    js=request("Hosted mini app script",BASE+"/backend/client-v107.js",raw=True)
+    if html!=Path("index.html").read_bytes() or js!=Path("backend/client-v107.js").read_bytes():
+        raise RuntimeError("Gateway web assets do not match packaged build")
+    print("Verified: HTML and JavaScript hosted on Yandex Cloud",flush=True)
     catalog=request("Catalog",BASE+"/api/catalog")
     if len(catalog.get("services",[]))!=8: raise RuntimeError("Catalog verification failed")
     for p in catalog.get("products",[]):
