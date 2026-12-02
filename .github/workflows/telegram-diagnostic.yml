@@ -1,0 +1,33 @@
+name: 3Dim isolated Telegram diagnostic
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'diagnostic/**'
+      - '.github/workflows/telegram-diagnostic.yml'
+permissions:
+  contents: read
+  id-token: write
+concurrency:
+  group: mid3dim-isolated-diagnostic
+  cancel-in-progress: false
+jobs:
+  diagnostic:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Validate diagnostic
+        run: |
+          node --check diagnostic/index.js
+          node --test diagnostic/index.test.js
+          python3 -m py_compile diagnostic/deploy.py
+      - name: Deploy and invoke isolated test function
+        run: python3 diagnostic/deploy.py
