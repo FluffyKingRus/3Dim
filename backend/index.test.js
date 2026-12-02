@@ -108,7 +108,7 @@ test('status change notifies customer and administrators without duplicates',asy
 test('lifetime stats count unique visitors including admins and historical buyers',()=>{
  const {calculateStats}=require('./index.js');
  const rows=[{userId:'43',status:'Заказ выдан'},{userId:'43',status:'Заказ в работе'},{userId:'77',status:'Завершено'},{userId:'99',status:'Заказ отменён'}];
- assert.deepEqual(calculateStats(['42','42','43','55'],rows),{visitors:5,submitted:4,completed:2,active:1,returning:1,conversion:60});
+ assert.deepEqual(calculateStats(['42','42','43','55'],rows),{visitors:5,submitted:4,completed:2,active:1,returning:0,conversion:60});
  assert.deepEqual(calculateStats([],[]),{visitors:0,submitted:0,completed:0,active:0,returning:0,conversion:0});
 });
 test('statistics enforce admin authorization before any database read',async()=>{
@@ -197,4 +197,24 @@ test('photo and database errors identify stage; no order is saved when photos fa
  await assert.rejects(()=>addOrder(sql,req,{id:'43'},{},async()=>{throw Error('storage failure')}),e=>e.status===503&&e.stage==='photos');
  assert.equal(inserted,false);
  await assert.rejects(()=>addOrder(sql,req,{id:'43'},{},async()=>[]),e=>e.status===503&&e.stage==='save');
+});
+
+test('repeat customers require at least two issued orders, not two submissions',()=>{
+ const {calculateStats}=require('./index.js');
+ const rows=[{userId:'43',status:'Заказ выдан'},{userId:'43',status:'Завершено'},{userId:'44',status:'Заказ выдан'},{userId:'44',status:'Заказ в работе'},{userId:'45',status:'Заказ отменён'},{userId:'45',status:'Заказ отменён'}];
+ const s=calculateStats([],rows);
+ assert.equal(s.returning,1);assert.equal(s.completed,3);assert.equal(s.submitted,6);
+});
+test('test cleanup selects only oldest cancelled order with matching admin owner and newer figurine',()=>{
+ const {selectTestOrder}=require('./index.js');const admin=new Set(['42']);
+ const row=(id,created,status,userId='42',productName='Фигурка')=>({id,created,data:JSON.stringify({id,date:created,userId,status,productName})});
+ const first=row('first-test','2026-12-01T10:00:00Z','Заказ отменён');
+ const real=row('second-real','2026-12-02T10:00:00Z','Заказ в работе');
+ assert.equal(selectTestOrder([real,first],admin).id,first.id);
+ assert.equal(selectTestOrder([first,real,row('third','2026-12-03T10:00:00Z','Заказ в обработке')],admin),null);
+ assert.equal(selectTestOrder([first],admin),null);
+ assert.equal(selectTestOrder([first,{...real,data:JSON.stringify({...JSON.parse(real.data),userId:'43'})}],admin),null);
+ assert.equal(selectTestOrder([first,real],new Set(['44'])),null);
+ assert.equal(selectTestOrder([row('first-test',first.created,'Заказ выдан'),real],admin),null);
+ assert.equal(selectTestOrder([first,row('second-real',real.created,'Заказ отменён')],admin),null);
 });

@@ -151,8 +151,39 @@ async function migrateStoriesV094(sql){
   await tx`INSERT INTO mid3dim_state (section,revision,data) VALUES (${marker},${uuid()},${'true'})`;
  });
 }
+
+const CLEANUP_MARKER='order_test_cleanup_v106';
+function selectTestOrder(rows,admins){
+ if(rows.length!==2)return null;
+ const pair=rows.map(r=>({row:r,order:normalizeOrder(JSON.parse(r.data))})).sort((a,b)=>String(a.row.created).localeCompare(String(b.row.created)));
+ const [first,second]=pair;
+ const a=first.order,b=second.order;
+ if(!orderIdOk(first.row.id)||!orderIdOk(second.row.id)||a.id!==first.row.id||b.id!==second.row.id||a.id===b.id)return null;
+ const createdA=Date.parse(first.row.created),createdB=Date.parse(second.row.created);
+ if(!Number.isFinite(createdA)||!Number.isFinite(createdB)||createdA>=createdB)return null;
+ if(String(a.userId)!==String(b.userId)||!admins.has(String(a.userId)))return null;
+ if(a.status!=='Заказ отменён'||b.status==='Заказ отменён'||!STATUS.includes(b.status)||!(/фигурк/i.test(b.productName||b.title||'')))return null;
+ return first.row;
+}
+async function cleanupTestOrder(sql){
+ if(await readState(sql,CLEANUP_MARKER))return;
+ await sql.begin(async tx=>{
+  if(await readState(tx,CLEANUP_MARKER))return;
+  const [rows]=await tx`SELECT id,created,data FROM mid3dim_orders ORDER BY created ASC LIMIT 3`;
+  const target=selectTestOrder(rows,adminIds());
+  const record=target?{status:'removed',backup:{id:target.id,created:target.created,data:target.data}}:{status:'skipped'};
+  // Preserve a private backup, remove only the precisely selected test order and its queued notices.
+  if(target){
+   await tx`DELETE FROM mid3dim_order_notifications WHERE orderId=${target.id}`;
+   await tx`DELETE FROM mid3dim_orders WHERE id=${target.id}`;
+  }
+  await tx`INSERT INTO mid3dim_state (section,revision,data) VALUES (${CLEANUP_MARKER},${uuid()},${JSON.stringify(record)})`;
+ });
+}
+async function cleanupStatus(sql){const state=await readState(sql,CLEANUP_MARKER);return state?.value?.status||'pending'}
+
 let initPromise;
-async function ensureInitialized(sql,ctx){if(!initPromise)initPromise=initialize(sql,ctx).then(()=>initializeSampleReviews(sql)).then(()=>migrateSlogan(sql)).then(()=>migrateStoriesV094(sql)).catch(e=>{initPromise=null;throw e});return initPromise}
+async function ensureInitialized(sql,ctx){if(!initPromise)initPromise=initialize(sql,ctx).then(()=>initializeSampleReviews(sql)).then(()=>migrateSlogan(sql)).then(()=>migrateStoriesV094(sql)).then(()=>cleanupTestOrder(sql).catch(e=>{console.warn('3Dim test order cleanup failed',e?.name||'Error')})).catch(e=>{initPromise=null;throw e});return initPromise}
 async function saveState(sql,section,b,ctx){
  const value=await normalize(section,b.value,ctx),rev=uuid();
  return sql.begin(async tx=>{const current=await readState(tx,section);if(!current||current.revision!==b.revision)fail(409,'Данные изменились. Обновите приложение');await tx`UPDATE mid3dim_state SET revision=${rev},data=${JSON.stringify(value)} WHERE section=${section}`;return {revision:rev,value}});
@@ -164,16 +195,16 @@ async function recordVisitor(sql,u){
  await sql`UPSERT INTO mid3dim_visitors (id) VALUES (${u.id})`;
 }
 function calculateStats(visitorIds,orderRows){
- const visitors=new Set(visitorIds.filter(id=>typeof id==='string'&&/^\d+$/.test(id))),customers=new Map();
+ const visitors=new Set(visitorIds.filter(id=>typeof id==='string'&&/^\d+$/.test(id))),customers=new Map(),completedCustomers=new Map();
  let submitted=0,completed=0,active=0;
  for(const raw of orderRows){
   const o=normalizeOrder(raw);submitted++;
   if(o.status==='Заказ выдан')completed++;
   else if(o.status!=='Заказ отменён')active++;
   const id=String(o.userId??'');
-  if(/^\d+$/.test(id)){visitors.add(id);customers.set(id,(customers.get(id)||0)+1)}
+  if(/^\d+$/.test(id)){visitors.add(id);customers.set(id,(customers.get(id)||0)+1);if(o.status==='Заказ выдан')completedCustomers.set(id,(completedCustomers.get(id)||0)+1)}
  }
- const returning=[...customers.values()].filter(n=>n>=2).length;
+ const returning=[...completedCustomers.values()].filter(n=>n>=2).length;
  return {visitors:visitors.size,submitted,completed,active,returning,conversion:visitors.size?Math.round(customers.size/visitors.size*1000)/10:0};
 }
 async function adminStats(sql,u){
@@ -475,7 +506,7 @@ async function testAdminNotification(u,send=telegram){
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
- const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.5'};
+ const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.6'};
 }
 
 
@@ -557,7 +588,7 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.5',build:20,checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:1,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.6',build:21,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,checkoutSchema:1,reviews:await listReviews(sql)})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
@@ -587,5 +618,5 @@ async function handler(event,ctx){
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен',...(e.stage?{stage:e.stage}:{})})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder};
 })();
