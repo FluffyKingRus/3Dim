@@ -113,8 +113,10 @@ async function initializeSampleReviews(sql){
  });
 }
 async function initialize(sql,ctx){
+ const [sections]=await sql`SELECT section FROM mid3dim_state`;
+ const existing=new Set(sections.map(r=>r.section));
  for(const section of [...PUBLIC,'finance']){
-  if(await readState(sql,section))continue;
+  if(existing.has(section))continue;
   const value=await normalize(section,section==='finance'?[]:seed[section],ctx);
   await sql.begin(async tx=>{if(!await readState(tx,section))await tx`INSERT INTO mid3dim_state (section,revision,data) VALUES (${section},${uuid()},${JSON.stringify(value)})`});
  }
@@ -188,7 +190,12 @@ async function saveState(sql,section,b,ctx){
  const value=await normalize(section,b.value,ctx),rev=uuid();
  return sql.begin(async tx=>{const current=await readState(tx,section);if(!current||current.revision!==b.revision)fail(409,'Данные изменились. Обновите приложение');await tx`UPDATE mid3dim_state SET revision=${rev},data=${JSON.stringify(value)} WHERE section=${section}`;return {revision:rev,value}});
 }
-async function catalog(sql){const result={},revisions={};for(const section of PUBLIC){const r=await readState(sql,section);if(!r)throw Error('Uninitialized');result[section]=r.value;revisions[section]=r.revision}return {...result,revisions}}
+async function catalog(sql){
+ const [rows]=await sql`SELECT section,revision,data FROM mid3dim_state WHERE section IN (${'services'},${'products'},${'works'},${'header'},${'stories'})`;
+ const result={},revisions={};for(const r of rows){if(!PUBLIC.includes(r.section))continue;result[r.section]=JSON.parse(r.data);revisions[r.section]=r.revision}
+ if(PUBLIC.some(section=>!Object.prototype.hasOwnProperty.call(result,section)))throw Error('Uninitialized');
+ return {...result,revisions};
+}
 async function listReviews(sql){const [rows]=await sql`SELECT data FROM mid3dim_reviews ORDER BY created DESC LIMIT 200`;return rows.map(r=>JSON.parse(r.data))}
 
 async function recordVisitor(sql,u){
@@ -347,7 +354,9 @@ function transitionOrder(input,b,u,now=new Date().toISOString()){
   const text=str(b.text??'',2000,false),photos=b.savedPhotos||[];
   if(!text&&!photos.length)fail(400,'Введите сообщение или добавьте фото');
   if(o.messages.length>=200)fail(409,'Лимит сообщений достигнут');
-  o.messages.push({id:uuid(),at:now,actor:u.is_admin?'admin':'client',name:u.name||'',text,photos});
+  const messageId=action==='message'&&b.messageId?b.messageId:uuid();
+  if(!orderIdOk(messageId))fail(400,'Некорректный номер сообщения');
+  o.messages.push({id:messageId,at:now,actor:u.is_admin?'admin':'client',actorId:u.id,name:u.name||'',text,photos,...(action==='message'?{notice:{state:'pending',oldStatus,lease:''}}:{})});
   if(action==='question'){adminChange();o.pendingPrice=null;o.question=text;setStatus(o,'Уточняем детали',u,now)}
   if(action==='message'&&String(o.userId)===u.id&&o.status==='Уточняем детали'){resumeStatus(o,u,now)}
   history(o,u,action==='question'?'Запрошены детали':'Сообщение',text.slice(0,300),now);
@@ -400,6 +409,10 @@ async function notifyOrderEvent(o,u,event,oldStatus,send=telegram,ids=adminIds()
 async function changeOrder(sql,id,b,u,ctx){
  // Ownership checked before upload and again in the transaction.
  const current=await readOrder(sql,id,u);
+ const actor=b.asCustomer===true&&String(current.userId)===u.id?{...u,is_admin:false}:u;
+ const messageReplay=o=>b.action==='message'&&b.messageId&&o.messages.some(m=>m.id===b.messageId&&String(m.actorId)===String(actor.id)&&m.actor===(actor.is_admin?'admin':'client'));
+ if(b.action==='message'&&b.messageId&&!orderIdOk(b.messageId))fail(400,'Некорректный номер сообщения');
+ if(messageReplay(current))return current;
  if(b.revision!==current.revision)fail(409,'Заказ изменился. Обновите карточку');
  if(b.action==='question'){assertAdmin(u);if(b.asCustomer===true)fail(403,'Доступ запрещён')}if(['question','message'].includes(b.action)&&CLOSED.has(current.status)&&b.action==='message')fail(409,'Заказ закрыт');
  const input={...b,savedPhotos:[]};
@@ -414,10 +427,35 @@ async function changeOrder(sql,id,b,u,ctx){
   }
  }
  if(['question','message'].includes(b.action))input.savedPhotos=await orderPhotos(b.photos,ctx,id,u);
- const actor=input.asCustomer===true&&String(current.userId)===u.id?{...u,is_admin:false}:u;
- const result=await sql.begin(async tx=>{const o=await readOrder(tx,id,actor);const result=transitionOrder(o,input,actor);await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(result.order)} WHERE id=${id}`;return result});
- await notifyOrderEvent(result.order,actor,result.event,result.oldStatus);return result.order;
+ const result=await sql.begin(async tx=>{const o=await readOrder(tx,id,actor);if(messageReplay(o))return {order:o,event:'message',oldStatus:o.status};const result=transitionOrder(o,input,actor);await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(result.order)} WHERE id=${id}`;return result});
+ if(result.event!=='message')await notifyOrderEvent(result.order,actor,result.event,result.oldStatus);
+ return result.order;
 }
+
+async function dispatchMessageNotice(sql,id,messageId,u,send=telegram){
+ if(!orderIdOk(messageId))fail(404,'Сообщение не найдено');
+ const lease=new Date(Date.now()+45000).toISOString(),now=new Date().toISOString();
+ const claimed=await sql.begin(async tx=>{
+  const o=await readOrder(tx,id,u),m=o.messages.find(x=>x.id===messageId);
+  if(!m||!m.notice||(!u.is_admin&&String(m.actorId)!==u.id))fail(404,'Сообщение не найдено');
+  if(m.notice.state==='sent'||(m.notice.state==='sending'&&m.notice.lease>now))return null;
+  m.notice={...m.notice,state:'sending',lease};
+  await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(o)} WHERE id=${id}`;
+  return {order:o,message:m};
+ });
+ if(!claimed)return {ok:true};
+ let result;
+ try{const m=claimed.message;result=await notifyOrderEvent(claimed.order,{id:m.actorId,is_admin:m.actor==='admin'},'message',m.notice.oldStatus,send)}
+ catch{result={failed:1}}
+ await sql.begin(async tx=>{
+  const o=await readOrder(tx,id,u),m=o.messages.find(x=>x.id===messageId);
+  if(!m||m.notice?.lease!==lease)return;
+  m.notice={...m.notice,state:result.failed?'pending':'sent',lease:''};
+  await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(o)} WHERE id=${id}`;
+ });
+ return {ok:!result.failed};
+}
+
 async function getPrivatePhoto(sql,id,key,u,ctx){
  if(!privateKeyOk(key))fail(404,'Фото не найдено');const o=await readOrder(sql,id,u);
  const photo=[...o.photos,...o.messages.flatMap(m=>m.photos||[])].find(p=>p.key===key);
@@ -506,7 +544,7 @@ async function testAdminNotification(u,send=telegram){
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
- const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.7'};
+ const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.8'};
 }
 
 
@@ -580,7 +618,8 @@ async function webhook(event,ctx){const expected=process.env.WEBHOOK_SECRET||cry
 const WEB_FILES=Object.freeze({
  '/':{file:'index.html',type:'text/html; charset=utf-8'},
  '/index.html':{file:'index.html',type:'text/html; charset=utf-8'},
- '/backend/client-v107.js':{file:'client-v107.js',type:'application/javascript; charset=utf-8'}
+ '/backend/client-v107.js':{file:'client-v107.js',type:'application/javascript; charset=utf-8'},
+ '/backend/client-v108.js':{file:'client-v108.js',type:'application/javascript; charset=utf-8'}
 });
 function serveWeb(path,readFile=require('node:fs').readFileSync){
  if(!Object.prototype.hasOwnProperty.call(WEB_FILES,path))return null;
@@ -602,8 +641,8 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.7',build:22,webHosting:1,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
- if(path==='/api/catalog'&&method==='GET'){const c=await catalog(sql);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,checkoutSchema:1,reviews:await listReviews(sql)})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.8',build:23,messageSchema:1,webHosting:1,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/catalog'&&method==='GET'){const [c,reviews]=await Promise.all([catalog(sql),listReviews(sql)]);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,checkoutSchema:1,messageSchema:1,reviews})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
  if(path==='/api/contact'&&method==='GET'){const [rows]=await sql`SELECT phone FROM mid3dim_contacts WHERE id=${u.id}`;return respond(200,{phone:rows[0]?.phone||null})}
@@ -611,6 +650,8 @@ async function handler(event,ctx){
  if(path==='/api/orders'&&method==='GET')return respond(200,{orders:await listMyOrders(sql,u)});
  const privateMatch=/^\/api\/orders\/([A-Za-z0-9-]+)\/photos\/([a-f0-9]+\.jpg)$/.exec(path);
  if(privateMatch&&method==='GET')return await getPrivatePhoto(sql,privateMatch[1],privateMatch[2],u,ctx);
+ const messageNotifyMatch=/^\/api\/orders\/([A-Za-z0-9-]+)\/messages\/([A-Za-z0-9-]+)\/notify$/.exec(path);
+ if(messageNotifyMatch&&method==='POST')return respond(200,await dispatchMessageNotice(sql,messageNotifyMatch[1],messageNotifyMatch[2],u));
  const notifyMatch=/^\/api\/orders\/([A-Za-z0-9-]+)\/notify$/.exec(path);
  if(notifyMatch&&method==='POST')return respond(200,await processOrderNotices(sql,notifyMatch[1],u));
  const orderMatch=/^\/api\/orders\/([A-Za-z0-9-]+)$/.exec(path);
@@ -632,5 +673,5 @@ async function handler(event,ctx){
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен',...(e.stage?{stage:e.stage}:{})})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder,serveWeb};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder,serveWeb,dispatchMessageNotice,catalog};
 })();

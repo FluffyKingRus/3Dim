@@ -93,10 +93,11 @@ def main():
             z.write(Path("backend")/f,f)
         z.write(Path("index.html"),"web/index.html")
         z.write(Path("backend/client-v107.js"),"web/client-v107.js")
+        z.write(Path("backend/client-v108.js"),"web/client-v108.js")
         lock=Path("backend/package-lock.json")
         if lock.exists(): z.write(lock,"package-lock.json")
     body={"functionId":FUNCTION,"runtime":"nodejs22","entrypoint":"index.handler",
-          "description":"3Dim backend 1.0.7 / "+os.environ.get("GITHUB_SHA","")[:12],
+          "description":"3Dim backend 1.0.8 / "+os.environ.get("GITHUB_SHA","")[:12],
           "resources":{"memory":"536870912"},"executionTimeout":"30s","serviceAccountId":RUNTIME_SA,
           "content":base64.b64encode(payload.getvalue()).decode(),"environment":env,"secrets":secrets}
     for k in ("connectivity","namedServiceAccounts","logOptions","metadataOptions","mounts","storageMounts"):
@@ -106,8 +107,8 @@ def main():
     print("Function version created:",version.get("id","confirmed"),flush=True)
     print("4. Update dedicated API Gateway specification",flush=True)
     paths={}
-    routes={"/":["get"],"/index.html":["get"],"/backend/client-v107.js":["get"],"/api/health":["get"],"/api/catalog":["get"],"/api/session":["get"],"/api/contact":["get"],
-            "/api/orders":["get","post"],"/api/orders/{id}":["get","put"],"/api/orders/{id}/notify":["post"],"/api/orders/{id}/photos/{key}":["get"],"/api/reviews":["post"],"/api/admin":["get"],"/api/admin/stats":["get"],"/api/admin/notifications":["get","post"],
+    routes={"/":["get"],"/index.html":["get"],"/backend/client-v107.js":["get"],"/backend/client-v108.js":["get"],"/api/health":["get"],"/api/catalog":["get"],"/api/session":["get"],"/api/contact":["get"],
+            "/api/orders":["get","post"],"/api/orders/{id}":["get","put"],"/api/orders/{id}/notify":["post"],"/api/orders/{id}/messages/{messageId}/notify":["post"],"/api/orders/{id}/photos/{key}":["get"],"/api/reviews":["post"],"/api/admin":["get"],"/api/admin/stats":["get"],"/api/admin/notifications":["get","post"],
             "/api/admin/state/{section}":["put"],"/api/admin/orders/{id}":["put"],
             "/api/admin/reviews/{id}":["delete"],"/api/media/{key}":["get"],"/api/webhook":["post"]}
     for path,methods in routes.items():
@@ -119,7 +120,7 @@ def main():
                 "responses":{"200":{"description":"Response"}},
                 "x-yc-apigateway-integration":{"type":"cloud_functions","function_id":FUNCTION,
                     "service_account_id":RUNTIME_SA,"payload_format_version":"1.0","tag":"$latest"}}
-    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.7"},"paths":paths}
+    spec={"openapi":"3.0.0","info":{"title":"mid3dim","version":"1.0.8"},"paths":paths}
     op=request("Update gateway",GATEWAY_API+"/apigateways/"+GATEWAY,method="PATCH",token=iam,data={"updateMask":"openapiSpec","openapiSpec":json.dumps(spec)})
     wait_operation(op,iam,"Gateway deployment")
     print("5. Smoke tests: database, catalog, storage, anonymous access denied",flush=True)
@@ -127,7 +128,7 @@ def main():
     for i in range(8):
         try:
             health=request("Health",BASE+"/api/health")
-            if health.get("version")=="1.0.7" and health.get("statsSchema")==2 and health.get("build")==22 and health.get("webHosting")==1 and health.get("checkoutSchema")==1 and health.get("notificationSchema")==3 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
+            if health.get("version")=="1.0.8" and health.get("statsSchema")==2 and health.get("build")==23 and health.get("messageSchema")==1 and health.get("webHosting")==1 and health.get("checkoutSchema")==1 and health.get("notificationSchema")==3 and health.get("fixSchema")==1 and health.get("orderSchema")==2 and health.get("ok") and health.get("ydb") and health.get("storage") and health.get("telegramConfigured") and health.get("adminsConfigured"): break
         except RuntimeError:
             pass
         time.sleep(5)
@@ -137,8 +138,8 @@ def main():
     if cleanup!="removed": print("::warning::Test order cleanup not applied; inspect exact order identity before removing",flush=True)
     # The published mini-app must be served from the gateway itself, not a redirect.
     html=request("Hosted mini app",BASE+"/?live=1",raw=True)
-    js=request("Hosted mini app script",BASE+"/backend/client-v107.js",raw=True)
-    if html!=Path("index.html").read_bytes() or js!=Path("backend/client-v107.js").read_bytes():
+    js=request("Hosted mini app script",BASE+"/backend/client-v108.js",raw=True)
+    if html!=Path("index.html").read_bytes() or js!=Path("backend/client-v108.js").read_bytes():
         raise RuntimeError("Gateway web assets do not match packaged build")
     print("Verified: HTML and JavaScript hosted on Yandex Cloud",flush=True)
     catalog=request("Catalog",BASE+"/api/catalog")
@@ -153,6 +154,7 @@ def main():
     request("Unauthenticated order denied",BASE+"/api/orders",method="POST",data={},expected=(401,))
     request("Unauthenticated order list denied",BASE+"/api/orders",expected=(401,))
     request("Unauthenticated order notifications denied",BASE+"/api/orders/test-order/notify",method="POST",data={},expected=(401,))
+    request("Unauthenticated message notice denied",BASE+"/api/orders/test-order/messages/test-message/notify",method="POST",data={},expected=(401,))
     request("Unauthenticated private photo denied",BASE+"/api/orders/test-order/photos/"+("a"*64)+".jpg",expected=(401,))
     if catalog.get("orderSchema")!=2: raise RuntimeError("Order schema verification failed")
     print("Verified: YDB, initial catalog, image reads, protected endpoints",flush=True)

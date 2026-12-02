@@ -227,3 +227,15 @@ test('gateway web hosting serves only explicitly allowlisted assets',()=>{
  assert.equal(js.headers['Content-Type'],'application/javascript; charset=utf-8');assert.ok(js.body.endsWith('/web/client-v107.js'));
  for(const path of ['/backend/index.js','/backend/seed.json','/../index.js','/api/orders','/__proto__','/constructor'])assert.equal(serveWeb(path,()=>{throw Error('must not read')}),null);
 });
+
+test('message ID is persisted with a pending notification and without Telegram access',()=>{
+ const {transitionOrder}=require('./index.js');
+ const o=orderData(req,cat,{id:'43'}),u={id:'43',is_admin:false};
+ const result=transitionOrder(o,{revision:o.revision,action:'message',messageId:'message-123456',text:'Hello',savedPhotos:[]},u);
+ const m=result.order.messages[0];assert.equal(m.id,'message-123456');assert.equal(m.actorId,'43');assert.equal(m.notice.state,'pending');
+});
+test('catalog reads all public sections with a single query',async()=>{
+ const {catalog}=require('./index.js');let queries=0;
+ const sql=async()=>{queries++;return [['services','products','works','header','stories'].map(section=>({section,revision:'r',data:JSON.stringify(section==='header'?{brand:'3Dim'}:[])}))]};
+ const c=await catalog(sql);assert.equal(c.header.brand,'3Dim');assert.equal(c.revisions.stories,'r');assert.equal(queries,1);
+});
