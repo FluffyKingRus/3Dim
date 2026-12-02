@@ -550,7 +550,7 @@ async function testAdminNotification(u,send=telegram){
 }
 async function notificationStats(sql,u){
  assertAdmin(u);const [rows]=await sql`SELECT state,recipient FROM mid3dim_order_notifications WHERE state != ${'sent'}`;
- const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.9'};
+ const ids=adminIds();return {pending:rows.length,configured:ids.size,version:'1.0.10'};
 }
 
 
@@ -626,7 +626,8 @@ const WEB_FILES=Object.freeze({
  '/index.html':{file:'index.html',type:'text/html; charset=utf-8'},
  '/backend/client-v107.js':{file:'client-v107.js',type:'application/javascript; charset=utf-8'},
  '/backend/client-v108.js':{file:'client-v108.js',type:'application/javascript; charset=utf-8'},
- '/backend/client-v109.js':{file:'client-v109.js',type:'application/javascript; charset=utf-8'}
+ '/backend/client-v109.js':{file:'client-v109.js',type:'application/javascript; charset=utf-8'},
+ '/backend/client-v110.js':{file:'client-v110.js',type:'application/javascript; charset=utf-8'}
 });
 function serveWeb(path,readFile=require('node:fs').readFileSync){
  if(!Object.prototype.hasOwnProperty.call(WEB_FILES,path))return null;
@@ -679,7 +680,7 @@ async function handler(event,ctx){
  return {statusCode:200,headers:{'Content-Type':mime,'Cache-Control':'public,max-age=31536000,immutable','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':ORIGIN},isBase64Encoded:true,body:Buffer.from(await res.arrayBuffer()).toString('base64')};
  }
  const sql=await database();await ensureInitialized(sql,ctx);
- if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.9',build:24,trainingSchema:1,messageSchema:1,webHosting:1,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
+ if(path==='/api/health'&&method==='GET'){const c=await catalog(sql);return respond(200,{ok:true,version:'1.0.10',build:25,trainingSchema:1,messageSchema:1,webHosting:1,testCleanup:await cleanupStatus(sql),checkoutSchema:1,notificationSchema:3,fixSchema:1,statsSchema:2,orderSchema:2,ydb:true,catalog:c.services.length===8,storage: c.products.every(p=>p.photo.startsWith(BASE+'/api/media/')),telegramConfigured:!!process.env.TG_TOKEN,adminsConfigured:adminIds().size>0})}
  if(path==='/api/catalog'&&method==='GET'){const [c,reviews]=await Promise.all([catalog(sql),listReviews(sql)]);return respond(200,{...c,stories:c.stories.filter(s=>s.visible),storySchema:2,orderSchema:2,fixSchema:1,checkoutSchema:1,messageSchema:1,trainingSchema:1,reviews})}
  const u=authenticate(headers['x-telegram-init-data']);
  if(path==='/api/session'&&method==='GET'){await recordVisitor(sql,u);return respond(200,u)}
