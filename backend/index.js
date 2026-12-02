@@ -356,7 +356,7 @@ function transitionOrder(input,b,u,now=new Date().toISOString()){
   if(o.messages.length>=200)fail(409,'Лимит сообщений достигнут');
   const messageId=action==='message'&&b.messageId?b.messageId:uuid();
   if(!orderIdOk(messageId))fail(400,'Некорректный номер сообщения');
-  o.messages.push({id:messageId,at:now,actor:u.is_admin?'admin':'client',actorId:u.id,name:u.name||'',text,photos,...(action==='message'?{notice:{state:'pending',oldStatus,lease:''}}:{})});
+  o.messages.push({id:messageId,at:now,actor:u.is_admin?'admin':'client',actorId:u.id,name:u.name||'',text,photos,...(action==='message'&&b.messageId?{notice:{state:'pending',oldStatus,lease:''}}:{})});
   if(action==='question'){adminChange();o.pendingPrice=null;o.question=text;setStatus(o,'Уточняем детали',u,now)}
   if(action==='message'&&String(o.userId)===u.id&&o.status==='Уточняем детали'){resumeStatus(o,u,now)}
   history(o,u,action==='question'?'Запрошены детали':'Сообщение',text.slice(0,300),now);
@@ -406,7 +406,7 @@ async function notifyOrderEvent(o,u,event,oldStatus,send=telegram,ids=adminIds()
  const results=await Promise.allSettled([...recipients].map(chat_id=>Promise.resolve().then(()=>sendOrderNotice(send,{chat_id,text,reply_markup:{inline_keyboard:[[{text:'Открыть заказ',web_app:{url:APP+'&order='+encodeURIComponent(o.id)+(ids.has(chat_id)&&chat_id!==o.userId?'&section=admin':'')}}]]}}))));
  const failed=results.filter(r=>r.status==='rejected').length;if(failed)console.warn('3Dim order event notifications failed: '+failed);return {failed,delivered:results.length-failed};
 }
-async function changeOrder(sql,id,b,u,ctx){
+async function changeOrder(sql,id,b,u,ctx,send=telegram){
  // Ownership checked before upload and again in the transaction.
  const current=await readOrder(sql,id,u);
  const actor=b.asCustomer===true&&String(current.userId)===u.id?{...u,is_admin:false}:u;
@@ -428,7 +428,7 @@ async function changeOrder(sql,id,b,u,ctx){
  }
  if(['question','message'].includes(b.action))input.savedPhotos=await orderPhotos(b.photos,ctx,id,u);
  const result=await sql.begin(async tx=>{const o=await readOrder(tx,id,actor);if(messageReplay(o))return {order:o,event:'message',oldStatus:o.status};const result=transitionOrder(o,input,actor);await tx`UPDATE mid3dim_orders SET data=${JSON.stringify(result.order)} WHERE id=${id}`;return result});
- if(result.event!=='message')await notifyOrderEvent(result.order,actor,result.event,result.oldStatus);
+ if(result.event!=='message'||!input.messageId)await notifyOrderEvent(result.order,actor,result.event,result.oldStatus,send);
  return result.order;
 }
 
@@ -673,5 +673,5 @@ async function handler(event,ctx){
  fail(404,'Метод не найден');
  }catch(e){if(!e.status)console.error('3Dim request failed',e.name,typeof e.code==='number'?e.code:'');return respond(e.status||503,{error:e.status?e.message:'Сервис временно недоступен',...(e.stage?{stage:e.stage}:{})})}
 }
-module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder,serveWeb,dispatchMessageNotice,catalog};
+module.exports={handler,authenticate,orderData,normalize,assertAdmin,orderMessage,notifyNewOrder,upgradeStories,normalizeOrder,transitionOrder,assertOwner,deliveryData,notifyOrderEvent,calculateStats,adminStats,recordVisitor,normalizePhone,canEditOrder,sendOrderNotice,testAdminNotification,notificationError,telegramRequest,addOrder,ensureOrderNotices,orderStageError,selectTestOrder,cleanupTestOrder,serveWeb,dispatchMessageNotice,catalog,changeOrder};
 })();

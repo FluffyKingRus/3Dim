@@ -239,3 +239,22 @@ test('catalog reads all public sections with a single query',async()=>{
  const sql=async()=>{queries++;return [['services','products','works','header','stories'].map(section=>({section,revision:'r',data:JSON.stringify(section==='header'?{brand:'3Dim'}:[])}))]};
  const c=await catalog(sql);assert.equal(c.header.brand,'3Dim');assert.equal(c.revisions.stories,'r');assert.equal(queries,1);
 });
+
+test('background message is durable and idempotent before any Telegram send',async()=>{
+ const {changeOrder}=require('./index.js');
+ const u={id:'43',is_admin:false};
+ let stored=orderData(req,cat,u),writes=0,notices=0;
+ const sql=async(parts,...args)=>{
+  const q=parts.join('?');
+  if(q.startsWith('SELECT data FROM mid3dim_orders'))return [[{data:JSON.stringify(stored)}]];
+  if(q.startsWith('UPDATE mid3dim_orders')){stored=JSON.parse(args[0]);writes++;return [[]]}
+  throw Error('unexpected query '+q);
+ };
+ sql.begin=fn=>fn(sql);
+ const input={action:'message',revision:stored.revision,messageId:'message-unique-01',text:'Hi',photos:[],asCustomer:true};
+ const send=async()=>{notices++};
+ await changeOrder(sql,stored.id,input,u,{},send);
+ await changeOrder(sql,stored.id,input,u,{},send);
+ assert.equal(stored.messages.length,1);assert.equal(writes,1);assert.equal(notices,0);
+ assert.equal(stored.messages[0].notice.state,'pending');
+});
