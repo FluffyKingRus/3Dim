@@ -236,7 +236,7 @@ test('message ID is persisted with a pending notification and without Telegram a
 });
 test('catalog reads all public sections with a single query',async()=>{
  const {catalog}=require('./index.js');let queries=0;
- const sql=async()=>{queries++;return [['services','products','works','header','stories'].map(section=>({section,revision:'r',data:JSON.stringify(section==='header'?{brand:'3Dim'}:[])}))]};
+ const sql=async()=>{queries++;return [['services','products','works','header','stories','courses'].map(section=>({section,revision:'r',data:JSON.stringify(section==='header'?{brand:'3Dim'}:[])}))]};
  const c=await catalog(sql);assert.equal(c.header.brand,'3Dim');assert.equal(c.revisions.stories,'r');assert.equal(queries,1);
 });
 
@@ -257,4 +257,16 @@ test('background message is durable and idempotent before any Telegram send',asy
  await changeOrder(sql,stored.id,input,u,{},send);
  assert.equal(stored.messages.length,1);assert.equal(writes,1);assert.equal(notices,0);
  assert.equal(stored.messages[0].notice.state,'pending');
+});
+
+test('training catalog validates fields and request uses current server terms',async()=>{
+ const {normalize,trainingRequestData}=require('./index.js');
+ const rows=await normalize('courses',seed.courses,{});assert.equal(rows.length,10);
+ const course=rows[0],input={requestId:'training-test',courseId:course.id,title:course.title,price:course.price,duration:course.duration,format:course.format,name:'Test',phone:'9082015560'};
+ const item=trainingRequestData(input,course,{id:'43'});assert.equal(item.price,course.price);assert.equal(item.phone,'+79082015560');assert.equal(item.status,'Новая');
+ assert.throws(()=>trainingRequestData({...input,price:1},course,{id:'43'}),e=>e.status===409);
+});
+test('training inbox is restricted before database access',async()=>{
+ const {listTrainingRequests}=require('./index.js');
+ await assert.rejects(()=>listTrainingRequests(()=>{throw Error('must not query')},{id:'43',is_admin:false}),e=>e.status===403);
 });
